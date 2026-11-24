@@ -14,6 +14,7 @@ import java.util.Queue;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -29,6 +30,7 @@ import io.hyperfoil.api.collection.ElasticPool;
 import io.hyperfoil.api.config.Benchmark;
 import io.hyperfoil.api.config.BenchmarkDefinitionException;
 import io.hyperfoil.api.config.Phase;
+import io.hyperfoil.api.connection.ConnectionStatsConsumer;
 import io.hyperfoil.api.session.AgentData;
 import io.hyperfoil.api.session.ControllerListener;
 import io.hyperfoil.api.session.GlobalData;
@@ -51,8 +53,10 @@ import io.netty.channel.EventLoopGroup;
 import io.netty.channel.epoll.Epoll;
 import io.netty.channel.epoll.Native;
 import io.vertx.core.AsyncResult;
+import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
+import io.vertx.core.Vertx;
 
 /**
  * @author <a href="mailto:julien@julienviet.com">Julien Viet</a>
@@ -175,13 +179,19 @@ public class SimulationRunner {
 
    public void openConnections(Function<Callable<Void>, Future<Void>> blockingHandler, Handler<AsyncResult<Void>> handler) {
       List<Future<?>> futures = new ArrayList<>();
+      Context ctx = Vertx.currentContext();
+      Function<Callable<Void>, CompletionStage<Void>> blockingAdapter = callable -> blockingHandler.apply(callable)
+            .toCompletionStage();
+      Consumer<CompletionStage<Void>> collector = stage -> futures
+            .add(ctx != null ? Future.fromCompletionStage(stage, ctx) : Future.fromCompletionStage(stage));
+
       for (PluginRunData plugin : runData) {
-         plugin.openConnections(blockingHandler, futures::add);
+         plugin.openConnections(blockingAdapter, collector);
       }
 
       Future.join(futures).onComplete(result -> {
          if (result.failed()) {
-            log.error("One of the HTTP client pools failed to start.");
+            log.error("One of the plugin client pools failed to start.", result.cause());
          }
          handler.handle(result.mapEmpty());
          jitterWatchdog.start();

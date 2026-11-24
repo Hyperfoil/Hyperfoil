@@ -4,9 +4,9 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.function.BiConsumer;
 
+import io.hyperfoil.api.connection.ConnectionStatsConsumer;
 import io.hyperfoil.clustering.messages.ConnectionStatsMessage;
 import io.hyperfoil.clustering.messenger.Messenger;
-import io.hyperfoil.core.impl.ConnectionStatsConsumer;
 import io.hyperfoil.core.util.LowHigh;
 
 public class ConnectionStatsSender implements ConnectionStatsConsumer {

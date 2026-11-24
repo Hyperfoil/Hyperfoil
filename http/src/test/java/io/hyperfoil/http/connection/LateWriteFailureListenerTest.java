@@ -16,10 +16,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 import io.hyperfoil.api.config.Benchmark;
+import io.hyperfoil.api.connection.ConnectionStatsConsumer;
 import io.hyperfoil.api.session.SequenceInstance;
 import io.hyperfoil.api.session.Session;
 import io.hyperfoil.api.statistics.Statistics;
-import io.hyperfoil.core.impl.ConnectionStatsConsumer;
 import io.hyperfoil.core.impl.EventLoopFactory;
 import io.hyperfoil.core.session.SessionFactory;
 import io.hyperfoil.http.HttpRequestPool;
