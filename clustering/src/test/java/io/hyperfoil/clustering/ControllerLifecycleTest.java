@@ -11,6 +11,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
@@ -23,10 +24,13 @@ import io.hyperfoil.api.config.Agent;
 import io.hyperfoil.api.config.Benchmark;
 import io.hyperfoil.api.deployment.DeployedAgent;
 import io.hyperfoil.api.deployment.Deployer;
+import io.hyperfoil.clustering.messages.SessionStatsMessage;
+import io.hyperfoil.clustering.messenger.IncomingMessage;
 import io.hyperfoil.controller.StatisticsStore;
 import io.vertx.core.AsyncResult;
 import io.vertx.core.Context;
 import io.vertx.core.Handler;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 
 /**
@@ -142,7 +146,13 @@ public class ControllerLifecycleTest {
       awaitOnEventLoop("an error to be recorded", () -> !run.errors.isEmpty());
 
       assertEquals(1, run.errors.size());
-      assertEquals("Agent failed to stop", run.errors.get(0).error.getMessage());
+      // The reason must be in the message itself, not just the cause: info.json and the CLI serialize
+      // only the message.
+      assertTrue(run.errors.get(0).error.getMessage().startsWith("Agent failed to stop: "),
+            "the message must carry the reason, was: " + run.errors.get(0).error.getMessage());
+      assertTrue(run.errors.get(0).error.getMessage().contains("No handlers for address no-such-agent"),
+            "the reason must explain why the agent could not be stopped, was: "
+                  + run.errors.get(0).error.getMessage());
       assertEquals("agent-0", run.errors.get(0).agent.name);
    }
 
@@ -243,6 +253,187 @@ public class ControllerLifecycleTest {
       assertEquals("Agent unexpectedly left the cluster.", run.errors.get(0).error.getMessage());
    }
 
+   /**
+    * A STOP the agent rejects must record the agent's reason like INITIALIZE does: info.json and the CLI
+    * serialize only the error message, so nesting the reason as a cause would lose it.
+    */
+   @Test
+   public void shouldRecordTheAgentReasonWhenItFailsToStop(@TempDir Path dir) throws Exception {
+      controller.init(vertx, vertx.getOrCreateContext());
+      Run run = runWithAgents(dir, AgentInfo.Status.READY);
+      run.agents.get(0).deploymentId = "stop-rejecting-agent";
+      controller.runs.put(run.id, run);
+      vertx.eventBus().consumer("stop-rejecting-agent", msg -> msg.fail(1, "sessions still active"));
+
+      runOnContextAndWait(() -> controller.stopSimulation(run));
+
+      awaitOnEventLoop("the stop failure to be recorded", () -> !run.errors.isEmpty());
+      assertEquals("Agent failed to stop: sessions still active", run.errors.get(0).error.getMessage());
+   }
+
+   /**
+    * A STOP request that settles after the controller stopped - the messenger was closed underneath an
+    * in-flight callback - must not blame the deliberate shutdown on the run: no error is recorded, but
+    * the agent still reaches a terminal state so the run is completed and persisted.
+    */
+   @Test
+   public void stopSimulationAfterStopMustNotBlameTheClosedMessenger(@TempDir Path dir) throws Exception {
+      controller.init(vertx, vertx.getOrCreateContext());
+      Run run = runWithAgents(dir, AgentInfo.Status.REGISTERED);
+      // Nothing is listening, so the STOP over the closed messenger fails on the spot.
+      run.agents.get(0).deploymentId = "no-such-agent";
+      awaitControllerStop();
+
+      runOnContextAndWait(() -> controller.stopSimulation(run));
+
+      awaitOnEventLoop("the agent to reach a terminal state",
+            () -> run.agents.get(0).status == AgentInfo.Status.FAILED);
+      assertTrue(run.errors.isEmpty(),
+            "a stopping controller must not blame its own shutdown on the run, but recorded: " + run.errors);
+   }
+
+   /**
+    * A publish that fails because the controller is stopping must not abort a live run over the closed
+    * messenger: the run is being torn down with the controller, and an error about the deliberate
+    * shutdown would be spurious.
+    */
+   @Test
+   public void abortRunAfterStopMustNotRecordSpuriousErrors(@TempDir Path dir) throws Exception {
+      controller.init(vertx, vertx.getOrCreateContext());
+      Run run = runWithAgents(dir, AgentInfo.Status.READY);
+      awaitControllerStop();
+
+      runOnContextAndWait(() -> controller.abortRun(run, "FINISH for phase main",
+            new IllegalStateException("This messenger is closed.")));
+
+      assertTrue(run.errors.isEmpty(),
+            "a stopping controller must not record its own shutdown as a run error: " + run.errors);
+      assertFalse(run.terminateTime.future().isComplete(),
+            "the aborted send must not stop the run during the shutdown");
+   }
+
+   /**
+    * A message queued on the context while the controller stops is still delivered after the messenger
+    * closed: the handler must drop it instead of acting on the run over the closed messenger - an
+    * AgentReadyMessage here would run the pre-hooks and start a simulation during teardown.
+    */
+   @Test
+   public void agentMessagesMustBeDroppedOnceTheControllerIsStopping(@TempDir Path dir) throws Exception {
+      controller.init(vertx, vertx.getOrCreateContext());
+      Run run = runWithAgents(dir, AgentInfo.Status.REGISTERED);
+      run.agents.get(0).deploymentId = "agent-0";
+      controller.runs.put(run.id, run);
+      awaitControllerStop();
+
+      AtomicReference<String> failureReason = new AtomicReference<>();
+      AtomicBoolean replied = new AtomicBoolean();
+      runOnContextAndWait(() -> controller.handleStats(new IncomingMessage() {
+         @Override
+         public Object body() {
+            return new SessionStatsMessage("agent-0", run.id, 0L, Map.of());
+         }
+
+         @Override
+         public void reply(Object value) {
+            replied.set(true);
+         }
+
+         @Override
+         public void fail(String reason) {
+            failureReason.set(reason);
+         }
+      }));
+
+      assertEquals("The controller is stopping", failureReason.get(),
+            "the sender must learn the controller is stopping instead of waiting for a reply that never comes");
+      assertFalse(replied.get(), "a stopping controller must not acknowledge messages it did not process");
+   }
+
+   /**
+    * A local INITIALIZE failure must record the nested causes in the message like a STOP failure does:
+    * info.json and the CLI serialize only the message, so nesting the raw cause as a cause would lose
+    * which nested class failed.
+    */
+   @Test
+   public void shouldRecordTheControllerReasonWhenInitializationFails(@TempDir Path dir) throws Exception {
+      controller.init(vertx, vertx.getOrCreateContext());
+      Run run = runWithAgents(dir, AgentInfo.Status.REGISTERED);
+      // Nothing is listening, so the INITIALIZE fails with NO_HANDLERS on this node.
+      run.agents.get(0).deploymentId = "no-such-agent";
+      controller.runs.put(run.id, run);
+
+      runOnContextAndWait(() -> controller.handleAgentsStarted(run));
+
+      awaitOnEventLoop("the failure to be recorded", () -> !run.errors.isEmpty());
+      assertTrue(run.errors.get(0).error.getMessage().startsWith("Agent failed to initialize: "),
+            "the message must carry the reason, was: " + run.errors.get(0).error.getMessage());
+      assertTrue(run.errors.get(0).error.getMessage().contains("No handlers for address no-such-agent"),
+            "the message must explain why the agent could not be initialized, was: "
+                  + run.errors.get(0).error.getMessage());
+   }
+
+   /**
+    * Vert.x still runs stop() when start() failed partway - e.g. the server was never created because
+    * the TLS/password configuration was rejected. The stop promise must settle: an exception thrown
+    * inside the close continuation is swallowed by the future's exception handling and nothing would
+    * ever complete the promise, hanging the undeploy - and with it the Vert.x close.
+    */
+   @Test
+   public void stopMustSettleWhenStartNeverCreatedTheServer() throws Exception {
+      controller.init(vertx, vertx.getOrCreateContext());
+      Promise<Void> stopped = Promise.promise();
+      vertx.runOnContext(nil -> {
+         try {
+            controller.stop(stopped);
+         } catch (Exception e) {
+            stopped.fail(e);
+         }
+      });
+
+      stopped.future().toCompletionStage().toCompletableFuture().get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+   }
+
+   /**
+    * The phase-control timer and the still-running runs' deploy timers must be cancelled before the
+    * messenger closes: a tick that survives the stop fires over the closed messenger, aborts a live
+    * run and writes spurious errors into the report the abort persists. Cancellation is verified by
+    * what is left to cancel: a timer stop() already cancelled can no longer be cancelled by the test,
+    * so both IDs are captured before the stop runs - probing the fields afterwards would only ever see
+    * -1, and prove nothing about the cancellation.
+    */
+   @Test
+   public void stopMustCancelThePhaseTimerAndTheActiveRunsDeployTimers(@TempDir Path dir) throws Exception {
+      controller.init(vertx, vertx.getOrCreateContext());
+      Run run = runWithAgents(dir, AgentInfo.Status.STARTING);
+      Promise<Void> stopped = Promise.promise();
+      AtomicLong phaseTimerId = new AtomicLong(-1);
+      AtomicLong deployTimerId = new AtomicLong(-1);
+      vertx.runOnContext(nil -> {
+         try {
+            // Far outside the test's horizon; they only ever fire if stop() leaves them armed.
+            controller.timerId = vertx.setTimer(10_000, id -> {
+            });
+            phaseTimerId.set(controller.timerId);
+            run.deployTimerId = vertx.setTimer(10_000, id -> {
+            });
+            deployTimerId.set(run.deployTimerId);
+            controller.runs.put(run.id, run);
+            controller.stop(stopped);
+         } catch (Exception e) {
+            stopped.fail(e);
+         }
+      });
+
+      stopped.future().toCompletionStage().toCompletableFuture().get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+      assertFalse(vertx.cancelTimer(phaseTimerId.get()), "the phase-control timer must be cancelled");
+      assertFalse(vertx.cancelTimer(deployTimerId.get()),
+            "the active run's deploy timer must be cancelled");
+      assertEquals(-1, controller.timerId,
+            "the cancelled phase timer's ID must be reset, so it cannot look live again");
+      assertEquals(-1, run.deployTimerId,
+            "the cancelled deploy timer's ID must be reset like the controller's timerId, so it cannot look live again");
+   }
+
    private Run runWithAgents(Path dir, AgentInfo.Status status) {
       Run run = new Run("0000000000000000", dir, Benchmark.forTesting());
       run.statsSupplier = () -> new StatisticsStore(run.benchmark, f -> {
@@ -264,6 +455,19 @@ public class ControllerLifecycleTest {
          }
       });
       done.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+   }
+
+   /** Runs controller.stop() and waits for its promise, so the test acts strictly after the stop. */
+   private void awaitControllerStop() throws Exception {
+      Promise<Void> stopped = Promise.promise();
+      runOnContextAndWait(() -> {
+         try {
+            controller.stop(stopped);
+         } catch (Exception e) {
+            stopped.fail(e);
+         }
+      });
+      stopped.future().toCompletionStage().toCompletableFuture().get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
    }
 
    /**

@@ -53,6 +53,10 @@ import io.hyperfoil.clustering.messages.PhaseStatsCompleteMessage;
 import io.hyperfoil.clustering.messages.RequestStatsMessage;
 import io.hyperfoil.clustering.messages.SessionStatsMessage;
 import io.hyperfoil.clustering.messages.StatsMessage;
+import io.hyperfoil.clustering.messenger.EventBusMessenger;
+import io.hyperfoil.clustering.messenger.IncomingMessage;
+import io.hyperfoil.clustering.messenger.Messenger;
+import io.hyperfoil.clustering.messenger.RemoteFailureException;
 import io.hyperfoil.clustering.util.PersistenceUtil;
 import io.hyperfoil.controller.CsvWriter;
 import io.hyperfoil.controller.JsonLoader;
@@ -74,35 +78,34 @@ import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
-import io.vertx.core.eventbus.DeliveryOptions;
-import io.vertx.core.eventbus.EventBus;
-import io.vertx.core.eventbus.Message;
-import io.vertx.core.eventbus.ReplyException;
-import io.vertx.core.internal.VertxInternal;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
-import io.vertx.core.spi.cluster.ClusterManager;
-import io.vertx.core.spi.cluster.NodeListener;
 
-public class ControllerVerticle extends AbstractVerticle implements NodeListener {
+public class ControllerVerticle extends AbstractVerticle {
    private static final Logger log = LogManager.getLogger(ControllerVerticle.class);
    private static final int MAX_IN_MEMORY_RUNS = Properties.getInt(Properties.MAX_IN_MEMORY_RUNS, 20);
    static final String DEFAULT_STATS_JSON = "all.json";
 
-   private EventBus eb;
+   private Messenger messenger;
    private ControllerServer server;
    private Deployer deployer;
+   // Volatile: set first in stop() and read by the feed handlers and request completions that may still
+   // be in flight while the stop tears the messenger down, so no run control or error recording blames
+   // the deliberate shutdown. Most readers run on the verticle context, but the flag is the invariant
+   // that must survive a callback racing the stop from any thread.
+   private volatile boolean stopped;
    private final AtomicInteger runIds = new AtomicInteger();
    private final Map<String, Benchmark> benchmarks = new HashMap<>();
    private final Map<String, BenchmarkSource> templates = new HashMap<>();
-   private long timerId = -1;
+   // Package-private: a lifecycle test arms it and asserts that stop() cancels it.
+   long timerId = -1;
 
    Map<String, Run> runs = new HashMap<>();
 
    @Override
    public void init(Vertx vertx, Context context) {
       super.init(vertx, context);
-      eb = vertx.eventBus();
+      messenger = new EventBusMessenger(vertx);
    }
 
    @Override
@@ -131,156 +134,11 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
       //noinspection ResultOfMethodCallIgnored
       Controller.HOOKS_DIR.resolve("post").toFile().mkdirs();
 
-      eb.consumer(Feeds.DISCOVERY, message -> {
-         // Whoever sends a hello waits for the reply; an exception here would only leave it to time out, with
-         // nothing in the log. Failing the reply gets the reason to the agent, which logs it and says hello again.
-         try {
-            if (message.body() instanceof AgentHello) {
-               handleAgentHello(message, (AgentHello) message.body());
-            } else {
-               log.error("Unknown message on discovery feed! {}", message.body());
-            }
-         } catch (Throwable e) {
-            log.error("Failed to process discovery message {}", message.body(), e);
-            message.fail(1, Util.explainCauses(e));
-         }
-      });
+      messenger.onMessage(Feeds.DISCOVERY, this::handleDiscovery);
 
-      eb.consumer(Feeds.RESPONSE, message -> {
-         // The agent sends these with request() and waits for the reply
-         try {
-            AgentStatusMessage msg = (AgentStatusMessage) message.body();
-            Run run = runs.get(msg.runId());
-            if (run == null) {
-               log.error("No run {}", msg.runId());
-               message.reply("OK");
-               return;
-            }
-            AgentInfo agent = run.agents.stream()
-                  .filter(a -> a.deploymentId != null && a.deploymentId.equals(msg.senderId())).findAny().orElse(null);
-            if (agent == null) {
-               log.error("No agent {} in run {}", msg.senderId(), run.id);
-               message.reply("OK");
-               return;
-            }
-            if (msg instanceof PhaseChangeMessage) {
-               handlePhaseChange(run, agent, (PhaseChangeMessage) msg);
-            } else if (msg instanceof ErrorMessage) {
-               ErrorMessage errorMessage = (ErrorMessage) msg;
-               run.errors.add(new Run.Error(agent, errorMessage.error()));
-               if (errorMessage.isFatal()) {
-                  agent.status = AgentInfo.Status.FAILED;
-                  stopSimulation(run);
-               }
-            } else if (msg instanceof AgentReadyMessage) {
-               agent.status = AgentInfo.Status.READY;
-               if (run.agents.stream().allMatch(a -> a.status == AgentInfo.Status.READY)) {
-                  startSimulation(run);
-               }
-            } else {
-               log.error("Unexpected type of message: {}", msg);
-            }
-            message.reply("OK");
-         } catch (Throwable e) {
-            log.error("Failed to process agent status message {}", message.body(), e);
-            message.fail(1, Util.explainCauses(e));
-         }
-      });
+      messenger.onMessage(Feeds.RESPONSE, this::handleResponse);
 
-      eb.consumer(Feeds.STATS, message -> {
-         // The agent sends these with request() and counts the replies down before it acknowledges STOP,
-         // so every path must answer - otherwise the agent hangs until the event bus reply timeout expires.
-         try {
-            if (!(message.body() instanceof StatsMessage)) {
-               log.error("Unknown message type: {}", message.body());
-               message.reply("OK");
-               return;
-            }
-            StatsMessage statsMessage = (StatsMessage) message.body();
-            Run run = runs.get(statsMessage.runId);
-            if (run != null) {
-               String agentName = run.agents.stream()
-                     .filter(ai -> ai.deploymentId != null && ai.deploymentId.equals(statsMessage.address))
-                     .map(ai -> ai.name).findFirst().orElse("<unknown>");
-               if (statsMessage instanceof RequestStatsMessage) {
-                  RequestStatsMessage rsm = (RequestStatsMessage) statsMessage;
-                  String phase = run.phase(rsm.phaseId);
-                  if (rsm.statistics != null) {
-                     boolean added = run.statisticsStore().record(agentName, rsm.phaseId, rsm.stepId, rsm.metric,
-                           rsm.statistics);
-                     if (log.isDebugEnabled()) {
-                        log.debug("Run {}: Received stats from {}({}): {}/{}/{}:{} ({} requests) - added:{}",
-                              rsm.runId, agentName, rsm.address, phase, rsm.stepId, rsm.metric,
-                              rsm.statistics.sequenceId, rsm.statistics.requestCount, added);
-                     }
-                     if (!added) {
-                        // warning already logged
-                        String errorMessage = String.format(
-                              "Received statistics for %s/%d/%s:%d with %d requests but the statistics are already completed; these statistics won't be reported.",
-                              phase, rsm.stepId, rsm.metric, rsm.statistics.sequenceId, rsm.statistics.requestCount);
-                        log.error(errorMessage);
-                        run.errors.add(new Run.Error(null, new BenchmarkExecutionException(errorMessage)));
-                     }
-                  }
-               } else if (statsMessage instanceof PhaseStatsCompleteMessage) {
-                  PhaseStatsCompleteMessage pscm = (PhaseStatsCompleteMessage) statsMessage;
-                  log.debug("Run {}: Received stats completion for phase {} from {}", run.id, pscm.phase, pscm.address);
-                  AgentInfo agent = run.agents.stream()
-                        .filter(a -> a.deploymentId != null && a.deploymentId.equals(pscm.address)).findFirst().orElse(null);
-                  if (agent == null) {
-                     log.error("Run {}: Cannot find agent {}", run.id, pscm.address);
-                  } else {
-                     PhaseInstance.Status prevStatus = agent.phases.put(pscm.phase, PhaseInstance.Status.STATS_COMPLETE);
-                     if (prevStatus == PhaseInstance.Status.STATS_COMPLETE) {
-                        // TODO: the stats might be completed both regularly and when the agent receives STOP
-                        log.info("Run {}: stats for phase {} are already completed, ignoring.", run.id, pscm.phase);
-                     } else if (run.agents.stream().map(a -> a.phases.get(pscm.phase))
-                           .allMatch(s -> s == PhaseInstance.Status.STATS_COMPLETE)) {
-                        ControllerPhase controllerPhase = run.phases.get(pscm.phase);
-                        if (controllerPhase != null) {
-                           tryCompletePhase(run, pscm.phase, controllerPhase);
-                        } else {
-                           log.error("Run {}: Cannot find phase {}!", run.id, pscm.phase);
-                        }
-                     }
-                  }
-               } else if (statsMessage instanceof SessionStatsMessage) {
-                  SessionStatsMessage sessionStatsMessage = (SessionStatsMessage) statsMessage;
-                  log.trace("Run {}: Received session pool stats from {}", sessionStatsMessage.runId,
-                        sessionStatsMessage.address);
-                  for (Map.Entry<String, LowHigh> entry : sessionStatsMessage.sessionStats.entrySet()) {
-                     run.statisticsStore().recordSessionStats(agentName, sessionStatsMessage.timestamp,
-                           entry.getKey(), entry.getValue().low, entry.getValue().high);
-                  }
-               } else if (statsMessage instanceof ConnectionStatsMessage) {
-                  ConnectionStatsMessage connectionStatsMessage = (ConnectionStatsMessage) statsMessage;
-                  log.trace("Run {}: Received connection stats from {}", connectionStatsMessage.runId,
-                        connectionStatsMessage.address);
-                  run.statisticsStore().recordConnectionStats(agentName, connectionStatsMessage.timestamp,
-                        connectionStatsMessage.stats);
-               } else if (statsMessage instanceof DelayStatsCompletionMessage) {
-                  DelayStatsCompletionMessage delayStatsCompletionMessage = (DelayStatsCompletionMessage) statsMessage;
-                  String phase = run.phase(delayStatsCompletionMessage.phaseId);
-                  log.trace("Run {}: Received request for extension from {} for phase {} by {} ms",
-                        delayStatsCompletionMessage.runId, delayStatsCompletionMessage.address,
-                        phase, delayStatsCompletionMessage.delay);
-                  ControllerPhase controllerPhase = run.phases.get(phase);
-                  if (controllerPhase != null) {
-                     controllerPhase.delayStatsCompletionUntil(
-                           System.currentTimeMillis() + delayStatsCompletionMessage.delay);
-                  } else {
-                     log.error("Run {}: Cannot find phase {}!", run.id, phase);
-                  }
-               }
-            } else {
-               log.error("Unknown run {}", statsMessage.runId);
-            }
-            message.reply("OK");
-         } catch (Throwable e) {
-            log.error("Failed to process stats message {}", message.body(), e);
-            message.fail(1, Util.explainCauses(e));
-         }
-      });
+      messenger.onMessage(Feeds.STATS, this::handleStats);
 
       if (vertx.isClustered()) {
          for (Deployer.Factory deployerFactory : ServiceLoader.load(Deployer.Factory.class)) {
@@ -294,12 +152,10 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
             throw new IllegalStateException(
                   "Hyperfoil is running in clustered mode but it couldn't load deployer '" + Controller.DEPLOYER + "'");
          }
-
-         if (vertx instanceof VertxInternal) {
-            ClusterManager clusterManager = ((VertxInternal) vertx).clusterManager();
-            clusterManager.nodeListener(this);
-         }
       }
+      // Deliberately outside the clustered check: the messenger makes this a no-op in local mode, and a
+      // transport that runs multi-node without a Vert.x cluster manager still reports node departures.
+      messenger.onNodeLeft(this::nodeLeft);
 
       if (!Controller.BENCHMARK_DIR.toFile().exists() && !Controller.BENCHMARK_DIR.toFile().mkdirs()) {
          log.error("Failed to create benchmark directory: {}", Controller.BENCHMARK_DIR);
@@ -307,6 +163,203 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
       startCountDown.increment();
       loadBenchmarks(startCountDown);
       startCountDown.countDown();
+   }
+
+   /**
+    * Handles an agent's hello on the discovery feed. Package-private so a test can drive it the way an
+    * agent's hello arrives.
+    */
+   void handleDiscovery(IncomingMessage message) {
+      // Whoever sends a hello waits for the reply; an exception here would only leave it to time out, with
+      // nothing in the log. Failing the reply gets the reason to the agent, which logs it and says hello again.
+      if (stopped) {
+         log.info("Ignoring a discovery message: the controller is stopping");
+         message.fail("The controller is stopping");
+         return;
+      }
+      try {
+         Object body = message.body();
+         if (body instanceof AgentHello hello) {
+            handleAgentHello(message, hello);
+         } else if (body == null) {
+            // The body could not be decoded (e.g. a Hyperfoil version mismatch); the comment above is
+            // exactly about this case, and without the failed reply the agent only ever times out.
+            log.error("Failed to decode the agent hello");
+            message.fail("Could not decode the hello message. Does this Agent have the same version as the Controller?");
+         } else {
+            log.error("Unknown message on discovery feed! {}", body);
+            message.fail("Unexpected message on the discovery feed");
+         }
+      } catch (Throwable e) {
+         log.error("Failed to process discovery message {}", message.body(), e);
+         message.fail(Util.explainCauses(e));
+      }
+   }
+
+   /**
+    * Handles an agent's status report on the response feed. Package-private so a test can drive it the
+    * way an agent's report arrives.
+    */
+   void handleResponse(IncomingMessage message) {
+      // The agent sends these with request() and waits for the reply
+      if (stopped) {
+         log.info("Ignoring an agent status message: the controller is stopping");
+         message.fail("The controller is stopping");
+         return;
+      }
+      try {
+         AgentStatusMessage msg = (AgentStatusMessage) message.body();
+         if (msg == null) {
+            // The body could not be decoded (e.g. a Hyperfoil version mismatch). Failing the reply gets
+            // the reason to the agent instead of a reply that never comes.
+            log.error("Failed to decode the agent status message");
+            message.fail("Could not decode the status message. Does this Agent have the same version as the Controller?");
+            return;
+         }
+         Run run = runs.get(msg.runId());
+         if (run == null) {
+            log.error("No run {}", msg.runId());
+            message.reply("OK");
+            return;
+         }
+         AgentInfo agent = run.agents.stream()
+               .filter(a -> a.deploymentId != null && a.deploymentId.equals(msg.senderId())).findAny().orElse(null);
+         if (agent == null) {
+            log.error("No agent {} in run {}", msg.senderId(), run.id);
+            message.reply("OK");
+            return;
+         }
+         if (msg instanceof PhaseChangeMessage) {
+            handlePhaseChange(run, agent, (PhaseChangeMessage) msg);
+         } else if (msg instanceof ErrorMessage) {
+            ErrorMessage errorMessage = (ErrorMessage) msg;
+            run.errors.add(new Run.Error(agent, errorMessage.error()));
+            if (errorMessage.isFatal()) {
+               agent.status = AgentInfo.Status.FAILED;
+               stopSimulation(run);
+            }
+         } else if (msg instanceof AgentReadyMessage) {
+            agent.status = AgentInfo.Status.READY;
+            if (run.agents.stream().allMatch(a -> a.status == AgentInfo.Status.READY)) {
+               startSimulation(run);
+            }
+         } else {
+            log.error("Unexpected type of message: {}", msg);
+         }
+         message.reply("OK");
+      } catch (Throwable e) {
+         log.error("Failed to process agent status message {}", message.body(), e);
+         message.fail(Util.explainCauses(e));
+      }
+   }
+
+   /**
+    * Handles an agent's statistics on the stats feed. Package-private so a test can drive it the way an
+    * agent's statistics arrive.
+    */
+   void handleStats(IncomingMessage message) {
+      // The agent sends these with request() and counts the replies down before it acknowledges STOP,
+      // so every path must answer - otherwise the agent hangs until the event bus reply timeout expires.
+      // A failed reply is an answer too: it tells the agent the statistics were not recorded.
+      if (stopped) {
+         log.info("Ignoring a stats message: the controller is stopping");
+         message.fail("The controller is stopping");
+         return;
+      }
+      try {
+         if (!(message.body() instanceof StatsMessage)) {
+            // Not replying "OK" here: an undecodable or unknown message was not recorded, and
+            // acknowledging it would hide the loss. Failing the reply tells the agent why.
+            log.error("Unknown message type: {}", message.body());
+            message.fail(message.body() == null
+                  ? "Could not decode the stats message. Does this Agent have the same version as the Controller?"
+                  : "Unexpected message type");
+            return;
+         }
+         StatsMessage statsMessage = (StatsMessage) message.body();
+         Run run = runs.get(statsMessage.runId);
+         if (run != null) {
+            String agentName = run.agents.stream()
+                  .filter(ai -> ai.deploymentId != null && ai.deploymentId.equals(statsMessage.address))
+                  .map(ai -> ai.name).findFirst().orElse("<unknown>");
+            if (statsMessage instanceof RequestStatsMessage) {
+               RequestStatsMessage rsm = (RequestStatsMessage) statsMessage;
+               String phase = run.phase(rsm.phaseId);
+               if (rsm.statistics != null) {
+                  boolean added = run.statisticsStore().record(agentName, rsm.phaseId, rsm.stepId, rsm.metric,
+                        rsm.statistics);
+                  if (log.isDebugEnabled()) {
+                     log.debug("Run {}: Received stats from {}({}): {}/{}/{}:{} ({} requests) - added:{}",
+                           rsm.runId, agentName, rsm.address, phase, rsm.stepId, rsm.metric,
+                           rsm.statistics.sequenceId, rsm.statistics.requestCount, added);
+                  }
+                  if (!added) {
+                     // warning already logged
+                     String errorMessage = String.format(
+                           "Received statistics for %s/%d/%s:%d with %d requests but the statistics are already completed; these statistics won't be reported.",
+                           phase, rsm.stepId, rsm.metric, rsm.statistics.sequenceId, rsm.statistics.requestCount);
+                     log.error(errorMessage);
+                     run.errors.add(new Run.Error(null, new BenchmarkExecutionException(errorMessage)));
+                  }
+               }
+            } else if (statsMessage instanceof PhaseStatsCompleteMessage) {
+               PhaseStatsCompleteMessage pscm = (PhaseStatsCompleteMessage) statsMessage;
+               log.debug("Run {}: Received stats completion for phase {} from {}", run.id, pscm.phase, pscm.address);
+               AgentInfo agent = run.agents.stream()
+                     .filter(a -> a.deploymentId != null && a.deploymentId.equals(pscm.address)).findFirst().orElse(null);
+               if (agent == null) {
+                  log.error("Run {}: Cannot find agent {}", run.id, pscm.address);
+               } else {
+                  PhaseInstance.Status prevStatus = agent.phases.put(pscm.phase, PhaseInstance.Status.STATS_COMPLETE);
+                  if (prevStatus == PhaseInstance.Status.STATS_COMPLETE) {
+                     // TODO: the stats might be completed both regularly and when the agent receives STOP
+                     log.info("Run {}: stats for phase {} are already completed, ignoring.", run.id, pscm.phase);
+                  } else if (run.agents.stream().map(a -> a.phases.get(pscm.phase))
+                        .allMatch(s -> s == PhaseInstance.Status.STATS_COMPLETE)) {
+                     ControllerPhase controllerPhase = run.phases.get(pscm.phase);
+                     if (controllerPhase != null) {
+                        tryCompletePhase(run, pscm.phase, controllerPhase);
+                     } else {
+                        log.error("Run {}: Cannot find phase {}!", run.id, pscm.phase);
+                     }
+                  }
+               }
+            } else if (statsMessage instanceof SessionStatsMessage) {
+               SessionStatsMessage sessionStatsMessage = (SessionStatsMessage) statsMessage;
+               log.trace("Run {}: Received session pool stats from {}", sessionStatsMessage.runId,
+                     sessionStatsMessage.address);
+               for (Map.Entry<String, LowHigh> entry : sessionStatsMessage.sessionStats.entrySet()) {
+                  run.statisticsStore().recordSessionStats(agentName, sessionStatsMessage.timestamp,
+                        entry.getKey(), entry.getValue().low, entry.getValue().high);
+               }
+            } else if (statsMessage instanceof ConnectionStatsMessage) {
+               ConnectionStatsMessage connectionStatsMessage = (ConnectionStatsMessage) statsMessage;
+               log.trace("Run {}: Received connection stats from {}", connectionStatsMessage.runId,
+                     connectionStatsMessage.address);
+               run.statisticsStore().recordConnectionStats(agentName, connectionStatsMessage.timestamp,
+                     connectionStatsMessage.stats);
+            } else if (statsMessage instanceof DelayStatsCompletionMessage) {
+               DelayStatsCompletionMessage delayStatsCompletionMessage = (DelayStatsCompletionMessage) statsMessage;
+               String phase = run.phase(delayStatsCompletionMessage.phaseId);
+               log.trace("Run {}: Received request for extension from {} for phase {} by {} ms",
+                     delayStatsCompletionMessage.runId, delayStatsCompletionMessage.address,
+                     phase, delayStatsCompletionMessage.delay);
+               ControllerPhase controllerPhase = run.phases.get(phase);
+               if (controllerPhase != null) {
+                  controllerPhase.delayStatsCompletionUntil(
+                        System.currentTimeMillis() + delayStatsCompletionMessage.delay);
+               } else {
+                  log.error("Run {}: Cannot find phase {}!", run.id, phase);
+               }
+            }
+         } else {
+            log.error("Unknown run {}", statsMessage.runId);
+         }
+         message.reply("OK");
+      } catch (Throwable e) {
+         log.error("Failed to process stats message {}", message.body(), e);
+         message.fail(Util.explainCauses(e));
+      }
    }
 
    private void tryCompletePhase(Run run, String phase, ControllerPhase controllerPhase) {
@@ -328,32 +381,20 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
       }
    }
 
-   /**
-    * Whether the clustered event bus can currently route to the agent's node. Returns true when we are not
-    * clustered at all, as then the agent shares this JVM's event bus.
-    */
-   private boolean canReachNode(String nodeId) {
-      if (!vertx.isClustered() || !(vertx instanceof VertxInternal)) {
-         return true;
-      }
-      ClusterManager clusterManager = ((VertxInternal) vertx).clusterManager();
-      return clusterManager == null || clusterManager.getNodes().contains(nodeId);
-   }
-
-   private void handleAgentHello(Message<Object> message, AgentHello hello) {
+   private void handleAgentHello(IncomingMessage message, AgentHello hello) {
       log.info("Received AgentHello from {} (nodeId={}, deploymentId={}, runId={})", hello.name(), hello.nodeId(),
             hello.deploymentId(), hello.runId());
       String runId = hello.runId();
       Run run = runs.get(runId);
       if (run == null) {
          log.error("Unknown run ID {}", runId);
-         message.fail(1, "Unknown run ID");
+         message.fail("Unknown run ID");
          return;
       }
       AgentInfo agentInfo = run.agents.stream().filter(a -> a.name.equals(hello.name())).findAny().orElse(null);
       if (agentInfo == null) {
          log.error("Unknown agent {} ({}/{})", hello.name(), hello.nodeId(), hello.deploymentId());
-         message.fail(1, "Unknown agent");
+         message.fail("Unknown agent");
          return;
       }
       log.info("Agent {} status before: {}, runId={}", hello.name(), agentInfo.status, runId);
@@ -362,14 +403,14 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
          message.reply("Ignoring");
          return;
       }
-      if (!canReachNode(hello.nodeId())) {
+      if (!messenger.canReach(hello.nodeId())) {
          // The hello proves the agent can reach us, but not that we can reach the agent: right after a
          // cluster merge our cluster manager may not list the agent's node yet, and sending to its control
          // address would fail with NO_HANDLERS. Reject the registration; the agent re-sends hello every
          // second, and the deployment timeout still fails the run if the node never shows up.
          log.info("Agent {} is not reachable yet (node {} is not in our cluster view), waiting for it to say hello again",
                hello.name(), hello.nodeId());
-         message.fail(1, "Agent node is not in the controller's cluster view yet");
+         message.fail("Agent node is not in the controller's cluster view yet");
          return;
       }
       log.debug("Registering agent {} ({}/{})", hello.name(), hello.nodeId(), hello.deploymentId());
@@ -423,14 +464,13 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
       runSimulation(run);
    }
 
-   @Override
-   public void nodeAdded(String nodeID) {
-   }
-
-   @Override
-   public void nodeLeft(String nodeID) {
-      // The cluster manager calls this from its own notification thread, while runs, agents and errors
-      // are only touched on the event loop.
+   /**
+    * Called by the messenger when a node leaves the cluster; the messenger delivers this on the context
+    * that registered it. Runs, agents and errors are event-loop-only state, and the hop below keeps the
+    * method safe even when it is invoked from another thread - a misbehaving transport, or the direct
+    * calls from the tests.
+    */
+   void nodeLeft(String nodeID) {
       context.runOnContext(nil -> {
          for (Run run : runs.values()) {
             if (run.terminateTime.future().isComplete()) {
@@ -518,10 +558,58 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
 
    @Override
    public void stop(Promise<Void> stopFuture) throws Exception {
+      // Before anything else, like AgentVerticle.stop(): whatever is still in flight - a request
+      // completion, a message queued on the context, a callback hopping onto it - must learn that the
+      // controller is done as soon as it runs, or it would act on a run over the messenger this stop is
+      // about to close and blame the deliberate shutdown for the failure.
+      stopped = true;
       if (deployer != null) {
          deployer.close();
       }
-      server.stop(stopFuture);
+      // Refuse work from the outside in, so nothing new runs over the closed messenger: stop the HTTP
+      // server, then cancel the timers, and only then close the messenger. close() rejects every
+      // further send on the spot, so a request or a tick that lands between the server stop and the
+      // close would abort a live run with "this messenger is closed" and write spurious errors into
+      // the report the abort persists. A server that was never created - start() failed before it got
+      // that far, and Vert.x still runs stop after a failed start - is handled below without a throw:
+      // an exception inside these continuations vanishes into the future's exception handling and the
+      // stop promise would never settle, hanging the undeploy.
+      // The server stop's and the close's completions guarantee no particular thread; runs are
+      // event-loop-only state, so the timer cancellations hop onto the context first, and the last
+      // continuation only logs and settles the stop future.
+      Future<Void> serverStop = server != null ? server.stop() : Future.succeededFuture();
+      serverStop.onComplete(serverResult -> context.runOnContext(nil -> {
+         if (timerId >= 0) {
+            vertx.cancelTimer(timerId);
+            timerId = -1;
+         }
+         for (Run run : runs.values()) {
+            // A run the deploy timeout still guards would fire it over the closed messenger below;
+            // a finished run's timer was cancelled already and its ID is stale.
+            if (!run.terminateTime.future().isComplete() && run.deployTimerId >= 0) {
+               vertx.cancelTimer(run.deployTimerId);
+               // Reset like timerId above: a cancelled timer's ID must not look live again.
+               run.deployTimerId = -1;
+            }
+         }
+         // Unregistering is asynchronous on a clustered transport - asynchronous and bounded: the removal
+         // is published to the cluster's registration registry, without a synchronous acknowledgment
+         // from every remote node - so the stop future settles only once the close completes: it cannot
+         // be done while messages still arrive. The event bus would unregister these consumers together
+         // with the verticle anyway; closing here gives a transport without that cleanup rule the same
+         // teardown.
+         messenger.close().onComplete(closeResult -> {
+            if (closeResult.failed()) {
+               // Continue stopping either way: the Vert.x close after the undeploy cleans up the rest.
+               log.error("Failed to unregister the controller message handlers", closeResult.cause());
+            }
+            if (serverResult.failed()) {
+               stopFuture.fail(serverResult.cause());
+            } else {
+               stopFuture.complete();
+            }
+         });
+      }));
    }
 
    private void tryProgressStatus(Run run, String phase) {
@@ -659,7 +747,8 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
       return null;
    }
 
-   private void handleAgentsStarted(Run run) {
+   /** Sends INITIALIZE to every registered agent; called once all of them said hello. */
+   void handleAgentsStarted(Run run) {
       vertx.cancelTimer(run.deployTimerId);
 
       if (run.description != null && !run.description.isEmpty()) {
@@ -679,30 +768,41 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
             log.error("{} Agent {}({}) already initializing, status is {}!", run.id, agent.name, agent.deploymentId,
                   agent.status);
          } else {
-            // Session allocation and the initialization GC can exceed the event bus's default timeout.
-            EventBusSend.request(eb, agent.deploymentId,
+            // Session allocation and the initialization GC can exceed the transport's default timeout.
+            messenger.request(agent.deploymentId,
                   new AgentControlMessage(AgentControlMessage.Command.INITIALIZE, agent.id, run.benchmark),
-                  new DeliveryOptions().setSendTimeout(Controller.AGENT_INIT_TIMEOUT))
+                  Controller.AGENT_INIT_TIMEOUT)
                   .onComplete(reply -> {
-                     Throwable cause;
-                     if (reply.failed()) {
-                        cause = reply.cause();
-                        log.error("{} Agent {}({}) failed to initialize", run.id, agent.name, agent.deploymentId);
-                        log.error("Failure thrown on the controller (this node): ", cause);
-                     } else {
-                        Message<Object> message = reply.result();
-                        if (message.body() instanceof ReplyException) {
-                           String msg = ((ReplyException) message.body()).getMessage();
-                           log.error("{} Agent {}({}) failed to initialize", run.id, agent.name, agent.deploymentId);
-                           log.error("Failure thrown on the agent node (see agent log for details): {}", msg);
-                           cause = new BenchmarkExecutionException(msg);
-                        } else {
-                           log.debug("{} Agent {}({}) was initialized.", run.id, agent.name, agent.deploymentId);
-                           return;
-                        }
+                     if (reply.succeeded()) {
+                        log.debug("{} Agent {}({}) was initialized.", run.id, agent.name, agent.deploymentId);
+                        return;
                      }
                      agent.status = AgentInfo.Status.FAILED;
-                     run.errors.add(new Run.Error(agent, cause));
+                     if (stopped) {
+                        // Checked before the ERROR logs below, like stopSimulation: the failure is most
+                        // likely the closed messenger, an error blaming the deliberate shutdown would be
+                        // spurious, and the status still counts the agent as terminal so the run is
+                        // completed and persisted.
+                        log.info("{} Agent {}({}) could not be initialized: the controller is stopping", run.id,
+                              agent.name, agent.deploymentId);
+                     } else {
+                        Throwable cause;
+                        if (reply.cause() instanceof RemoteFailureException remoteFailure) {
+                           cause = new BenchmarkExecutionException(remoteFailure.getMessage());
+                           log.error("{} Agent {}({}) failed to initialize", run.id, agent.name, agent.deploymentId);
+                           log.error("Failure thrown on the agent node (see agent log for details): {}",
+                                 remoteFailure.getMessage());
+                        } else {
+                           // The reason goes into the message like the remote branch above: info.json and the CLI
+                           // serialize only the message, so nesting the raw cause would lose it - explainCauses
+                           // keeps which nested class failed, e.g. in the serialization of the benchmark.
+                           cause = new BenchmarkExecutionException(
+                                 "Agent failed to initialize: " + Util.explainCauses(reply.cause()), reply.cause());
+                           log.error("{} Agent {}({}) failed to initialize", run.id, agent.name, agent.deploymentId);
+                           log.error("Failure thrown on the controller (this node): ", reply.cause());
+                        }
+                        run.errors.add(new Run.Error(agent, cause));
+                     }
                      stopSimulation(run);
                   });
          }
@@ -754,20 +854,20 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
       for (ControllerPhase phase : run.phases.values()) {
          if (phase.status() == ControllerPhase.Status.RUNNING
                && phase.absoluteStartTime() + phase.definition().duration() <= now) {
-            EventBusSend.publish(eb, Feeds.control(run.id),
+            messenger.publish(Feeds.control(run.id),
                   new PhaseControlMessage(PhaseControlMessage.Command.FINISH, phase.definition().name, null),
                   e -> abortRun(run, "FINISH for phase " + phase.definition().name, e));
             phase.status(run.id, ControllerPhase.Status.FINISHING);
          }
          if (phase.status() == ControllerPhase.Status.FINISHED) {
             if (phase.definition().maxDuration() >= 0 && phase.absoluteStartTime() + phase.definition().maxDuration() <= now) {
-               EventBusSend.publish(eb, Feeds.control(run.id),
+               messenger.publish(Feeds.control(run.id),
                      new PhaseControlMessage(PhaseControlMessage.Command.TERMINATE, phase.definition().name, null),
                      e -> abortRun(run, "TERMINATE for phase " + phase.definition().name, e));
                phase.status(run.id, ControllerPhase.Status.TERMINATING);
             } else if (phase.definition().terminateAfterStrict().stream().map(run.phases::get)
                   .allMatch(p -> p.status().isTerminated())) {
-               EventBusSend.publish(eb, Feeds.control(run.id),
+               messenger.publish(Feeds.control(run.id),
                      new PhaseControlMessage(PhaseControlMessage.Command.TRY_TERMINATE, phase.definition().name, null),
                      e -> abortRun(run, "TRY_TERMINATE for phase " + phase.definition().name, e));
             }
@@ -779,7 +879,7 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
          if (!newGlobalData.isEmpty()) {
             run.newGlobalData = new HashMap<>();
          }
-         EventBusSend.publish(eb, Feeds.control(run.id),
+         messenger.publish(Feeds.control(run.id),
                new PhaseControlMessage(PhaseControlMessage.Command.RUN, phase.definition().name, newGlobalData),
                e -> abortRun(run, "RUN for phase " + phase.definition().name, e));
          phase.absoluteStartTime(now);
@@ -810,9 +910,17 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
    /**
     * Fails the run because a message could not be put on the wire. A phase control message that never leaves
     * the controller leaves the agents running something other than what the results will claim was run, so
-    * the run is stopped rather than allowed to report numbers nobody can trust.
+    * the run is stopped rather than allowed to report numbers nobody can trust. Package-private so a
+    * lifecycle test can drive it the way the publishes above do.
     */
-   private void abortRun(Run run, String what, Throwable cause) {
+   void abortRun(Run run, String what, Throwable cause) {
+      if (stopped) {
+         // The send failed because the controller is stopping and closed the messenger underneath it: an
+         // error blaming the deliberate shutdown would be spurious, and the run is being torn down with
+         // the controller anyway.
+         log.info("{} Cannot send {}; the controller is stopping", run.id, what, cause);
+         return;
+      }
       log.error("{} Cannot send {}; aborting the run", run.id, what, cause);
       run.errors.add(new Run.Error(null,
             new BenchmarkExecutionException("Cannot send " + what + "; the run cannot produce valid results.", cause)));
@@ -846,25 +954,37 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
             continue;
          }
          agent.status = AgentInfo.Status.STOPPING;
-         EventBusSend.request(eb, agent.deploymentId, new AgentControlMessage(AgentControlMessage.Command.STOP, agent.id, null))
+         messenger.request(agent.deploymentId, new AgentControlMessage(AgentControlMessage.Command.STOP, agent.id, null))
                .onComplete(reply -> {
-                  if (reply.succeeded() && !(reply.result() instanceof Throwable)) {
+                  if (reply.succeeded()) {
                      agent.status = AgentInfo.Status.STOPPED;
                      log.info("Agent {}/{} stopped successfully.", agent.name, agent.deploymentId);
                   } else {
                      agent.status = AgentInfo.Status.FAILED;
-                     log.error("Agent {}/{} failed to stop", agent.name, agent.deploymentId);
-                     Throwable cause;
-                     if (reply.result() instanceof Throwable) {
-                        cause = (Throwable) reply.result();
-                        log.error("Failure thrown on the agent node (see agent log for details): ", cause);
+                     if (stopped) {
+                        // The STOP never left the closed messenger, so the failure is the controller's own
+                        // shutdown, not the run's. The status still counts the agent as terminal so the
+                        // run is completed and persisted below.
+                        log.info("Agent {}/{} could not be stopped: the controller is stopping", agent.name,
+                              agent.deploymentId);
                      } else {
-                        cause = reply.cause();
-                        log.error("Failure thrown on the controller (this node): ", cause);
+                        log.error("Agent {}/{} failed to stop", agent.name, agent.deploymentId);
+                        Throwable cause = reply.cause();
+                        if (cause instanceof RemoteFailureException remoteFailure) {
+                           log.error("Failure thrown on the agent node (see agent log for details): {}",
+                                 remoteFailure.getMessage());
+                           // Record the agent's reason in the message like INITIALIZE does: info.json and the
+                           // CLI serialize only the message, so nesting the reason as a cause would lose it.
+                           run.errors.add(new Run.Error(agent,
+                                 new BenchmarkExecutionException("Agent failed to stop: " + remoteFailure.getMessage())));
+                        } else {
+                           log.error("Failure thrown on the controller (this node): ", cause);
+                           // The reason goes into the message like the remote branch above: info.json and the
+                           // CLI serialize only the message, so nesting the reason as a cause would lose it.
+                           run.errors.add(new Run.Error(agent,
+                                 new BenchmarkExecutionException("Agent failed to stop: " + Util.explainCauses(cause), cause)));
+                        }
                      }
-                     // Record it, not just log it: otherwise info.json shows no error for this agent.
-                     run.errors.add(new Run.Error(agent,
-                           new BenchmarkExecutionException("Agent failed to stop", cause)));
                   }
                   // Either branch above is terminal. Check if all are stopped
                   completeRunIfAllAgentsStoppedOrFailed(run);
@@ -1080,7 +1200,7 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
                   entry.getValue().status(run.id, ControllerPhase.Status.CANCELLED);
                } else {
                   entry.getValue().status(run.id, ControllerPhase.Status.TERMINATING);
-                  EventBusSend.publish(eb, Feeds.control(run.id),
+                  messenger.publish(Feeds.control(run.id),
                         new PhaseControlMessage(PhaseControlMessage.Command.TERMINATE, entry.getKey(), null),
                         e -> abortRun(run, "TERMINATE for phase " + entry.getKey(), e));
                }
@@ -1205,44 +1325,30 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
 
    public void listSessions(Run run, boolean includeInactive, BiConsumer<AgentInfo, String> sessionStateHandler,
          Handler<AsyncResult<Void>> completionHandler) {
-      invokeOnAgents(run, AgentControlMessage.Command.LIST_SESSIONS, includeInactive, completionHandler, (agent, result) -> {
-         if (result.failed()) {
-            log.error("Agent {} failed listing sessions", agent, result.cause());
-            sessionStateHandler.accept(agent, "");
-         } else if (result.result() instanceof Throwable) {
-            log.error("Agent {} has thrown an error while listing sessions", agent, (Throwable) result.result());
-            sessionStateHandler.accept(agent, "");
-         } else {
-            @SuppressWarnings("unchecked")
-            List<String> sessions = (List<String>) result.result().body();
-            for (String state : sessions) {
-               sessionStateHandler.accept(agent, state);
-            }
+      // The handler only sees agents that answered; failures end the whole operation in invokeOnAgents.
+      invokeOnAgents(run, AgentControlMessage.Command.LIST_SESSIONS, includeInactive, completionHandler, (agent, sessions) -> {
+         @SuppressWarnings("unchecked")
+         List<String> sessionStates = (List<String>) sessions;
+         for (String state : sessionStates) {
+            sessionStateHandler.accept(agent, state);
          }
       });
    }
 
    public void listConnections(Run run, BiConsumer<AgentInfo, String> connectionHandler,
          Handler<AsyncResult<Void>> completionHandler) {
-      invokeOnAgents(run, AgentControlMessage.Command.LIST_CONNECTIONS, null, completionHandler, (agent, result) -> {
-         if (result.failed()) {
-            log.error("Agent {} failed listing connections", agent, result.cause());
-            connectionHandler.accept(agent, "");
-         } else if (result.result() instanceof Throwable) {
-            log.error("Agent {} has thrown an error while listing connections", agent, (Throwable) result.result());
-            connectionHandler.accept(agent, "");
-         } else {
-            @SuppressWarnings("unchecked")
-            List<String> connections = (List<String>) result.result().body();
-            for (String state : connections) {
-               connectionHandler.accept(agent, state);
-            }
+      // The handler only sees agents that answered; failures end the whole operation in invokeOnAgents.
+      invokeOnAgents(run, AgentControlMessage.Command.LIST_CONNECTIONS, null, completionHandler, (agent, connections) -> {
+         @SuppressWarnings("unchecked")
+         List<String> connectionStates = (List<String>) connections;
+         for (String state : connectionStates) {
+            connectionHandler.accept(agent, state);
          }
       });
    }
 
    private void invokeOnAgents(Run run, AgentControlMessage.Command command, Object param,
-         Handler<AsyncResult<Void>> completionHandler, BiConsumer<AgentInfo, AsyncResult<Message<Object>>> handler) {
+         Handler<AsyncResult<Void>> completionHandler, BiConsumer<AgentInfo, Object> handler) {
       AtomicInteger agentCounter = new AtomicInteger(1);
       for (AgentInfo agent : run.agents) {
          if (agent.status.ordinal() >= AgentInfo.Status.STOPPED.ordinal()) {
@@ -1250,12 +1356,12 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
             continue;
          }
          agentCounter.incrementAndGet();
-         EventBusSend.request(eb, agent.deploymentId, new AgentControlMessage(command, agent.id, param)).onComplete(result -> {
+         messenger.request(agent.deploymentId, new AgentControlMessage(command, agent.id, param)).onComplete(result -> {
             if (result.failed()) {
                log.error("Failed to connect to agent {}", agent.name, result.cause());
                completionHandler.handle(Future.failedFuture(result.cause()));
             } else {
-               handler.accept(agent, result);
+               handler.accept(agent, result.result());
                if (agentCounter.decrementAndGet() == 0) {
                   completionHandler.handle(Future.succeededFuture());
                }

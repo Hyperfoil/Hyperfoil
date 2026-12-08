@@ -207,8 +207,8 @@ class ControllerServer implements ApiService {
       });
    }
 
-   void stop(Promise<Void> stopFuture) {
-      httpServer.close().onComplete(stopFuture);
+   Future<Void> stop() {
+      return httpServer.close();
    }
 
    @Override
