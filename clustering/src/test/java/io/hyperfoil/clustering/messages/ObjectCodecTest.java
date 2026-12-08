@@ -1,8 +1,8 @@
 package io.hyperfoil.clustering.messages;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
@@ -75,19 +75,24 @@ public class ObjectCodecTest {
     * unserializable object is, not later at the receiver.
     */
    @Test
-   public void shouldFailTheSendRatherThanFrameATruncatedObject() {
+   public void shouldFailTheSendWithoutLeavingAFrameBehind() {
       Buffer buffer = Buffer.buffer();
 
       assertThrows(UncheckedIOException.class, () -> codec.encodeToWire(buffer, new Object()));
-      assertEquals(0, buffer.getInt(0), "a failed encode must not stamp a length over the partial payload");
+      assertEquals(0, buffer.length(), "a failed encode must not leave a frame behind");
    }
 
+   /**
+    * A payload that cannot be decoded on this node, e.g. because the sender runs a different version, must
+    * surface as a null body rather than a thrown exception: handlers rely on the null body to fail the reply
+    * and tell the sender why, instead of leaving it waiting for a reply that never comes.
+    */
    @Test
-   public void shouldLeaveThePartialWriteForTheCallerToDiscard() {
-      Buffer buffer = Buffer.buffer();
+   public void shouldReturnNullBodyWhenThePayloadCannotBeDecoded() {
+      byte[] garbage = { 0x0a, 0x0b, 0x0c, 0x0d, 0x0e };
+      Buffer buffer = Buffer.buffer().appendInt(garbage.length).appendBytes(garbage);
 
-      assertThrows(UncheckedIOException.class, () -> codec.encodeToWire(buffer, new Object()));
-      assertTrue(buffer.length() > Integer.BYTES, "the failed encode is not rolled back");
+      assertNull(codec.decodeFromWire(0, buffer));
    }
 
    @Test
