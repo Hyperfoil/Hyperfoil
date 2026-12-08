@@ -18,18 +18,17 @@ import io.hyperfoil.clustering.messages.AgentReadyMessage;
 import io.hyperfoil.clustering.messages.ErrorMessage;
 import io.hyperfoil.clustering.messages.PhaseChangeMessage;
 import io.hyperfoil.clustering.messages.PhaseControlMessage;
+import io.hyperfoil.clustering.messenger.EventBusMessenger;
+import io.hyperfoil.clustering.messenger.IncomingMessage;
+import io.hyperfoil.clustering.messenger.Messenger;
+import io.hyperfoil.clustering.messenger.RemoteFailureException;
+import io.hyperfoil.clustering.messenger.Subscription;
 import io.hyperfoil.core.impl.SimulationRunner;
 import io.hyperfoil.core.util.CountDown;
 import io.hyperfoil.impl.Util;
 import io.hyperfoil.internal.Properties;
 import io.vertx.core.AbstractVerticle;
 import io.vertx.core.Context;
-import io.vertx.core.eventbus.EventBus;
-import io.vertx.core.eventbus.Message;
-import io.vertx.core.eventbus.MessageConsumer;
-import io.vertx.core.eventbus.ReplyException;
-import io.vertx.core.eventbus.ReplyFailure;
-import io.vertx.core.internal.VertxInternal;
 
 public class AgentVerticle extends AbstractVerticle {
    private static Logger log = LogManager.getLogger(AgentVerticle.class);
@@ -38,10 +37,10 @@ public class AgentVerticle extends AbstractVerticle {
    private String deploymentId;
    private String nodeId = "in-vm";
    private String runId;
-   private EventBus eb;
+   private Messenger messenger;
 
    private SimulationRunner runner;
-   private MessageConsumer<Object> controlFeedConsumer;
+   private Subscription controlFeedConsumer;
    private long statsTimerId = -1;
    private RequestStatsSender requestStatsSender;
    private CountDown statisticsCountDown;
@@ -70,30 +69,25 @@ public class AgentVerticle extends AbstractVerticle {
             throw new IllegalStateException("No run ID defined for this agent.");
          }
       }
-      eb = vertx.eventBus();
-
-      if (vertx.isClustered()) {
-         if (vertx instanceof VertxInternal) {
-            nodeId = ((VertxInternal) vertx).clusterManager().getNodeId();
-         }
-      }
+      messenger = new EventBusMessenger(vertx);
+      nodeId = messenger.nodeId();
       // Vert.x 4.5.26+ deployment IDs are local to a JVM in this setup; agent control addresses must be cluster-wide unique.
       deploymentId = agentControlAddress(vertxDeploymentId);
       log.info("Agent {} for run {} uses control address {} (Vert.x deployment ID {}, node ID {})", name, runId,
             deploymentId, vertxDeploymentId, nodeId);
 
-      eb.consumer(deploymentId, message -> {
+      messenger.onMessage(deploymentId, message -> {
          try {
             AgentControlMessage controlMessage = (AgentControlMessage) message.body();
             if (controlMessage == null) {
                log.error("{} Failed to decode message body", deploymentId);
-               message.fail(1, "Could not decode message body. Does this Agent have the same version as the Controller?");
+               message.fail("Could not decode message body. Does this Agent have the same version as the Controller?");
                return;
             }
             handleAgentControlMessage(message, controlMessage);
          } catch (Throwable t) {
             log.error("Processing of message failed", t);
-            message.fail(1, t.getMessage());
+            message.fail(Util.explainCauses(t));
          }
       });
 
@@ -103,7 +97,7 @@ public class AgentVerticle extends AbstractVerticle {
          }
          // No abortRun here: before registration the controller has no agent to attach an ErrorMessage to, so
          // the run is failed by the deployment timeout instead. Log it so the retry loop is not silent.
-         EventBusSend.request(eb, Feeds.DISCOVERY, new AgentHello(name, nodeId, deploymentId, runId),
+         messenger.request(Feeds.DISCOVERY, new AgentHello(name, nodeId, deploymentId, runId),
                e -> log.error("{} Cannot encode AgentHello; this agent will never register and the controller "
                      + "will fail the run when deployment times out.", deploymentId, e))
                .onComplete(reply -> {
@@ -111,18 +105,12 @@ public class AgentVerticle extends AbstractVerticle {
                   if (reply.succeeded()) {
                      log.info("{} Got reply from controller.", deploymentId);
                      vertx.cancelTimer(timerId);
+                  } else if (reply.cause() instanceof RemoteFailureException) {
+                     // The controller rejected us; it says why. This is retryable - it happens while
+                     // the controller cannot route back to this node yet - so keep saying hello.
+                     log.info("{} Controller refused the registration: {}", deploymentId, reply.cause().getMessage());
                   } else {
-                     if (reply.cause() instanceof ReplyException) {
-                        ReplyFailure replyFailure = ((ReplyException) reply.cause()).failureType();
-                        if (replyFailure == ReplyFailure.RECIPIENT_FAILURE) {
-                           // The controller rejected us; it says why. This is retryable - it happens while
-                           // the controller cannot route back to this node yet - so keep saying hello.
-                           log.info("{} Controller refused the registration: {}", deploymentId,
-                                 reply.cause().getMessage());
-                        } else {
-                           log.info("{} Failed to register: {}", deploymentId, replyFailure);
-                        }
-                     }
+                     log.info("{} Failed to register: {}", deploymentId, reply.cause());
                   }
                });
       });
@@ -138,22 +126,20 @@ public class AgentVerticle extends AbstractVerticle {
       BenchmarkExecutionException error = new BenchmarkExecutionException(
             "Failure handling " + what + "; the run cannot produce valid results.", cause);
       log.error("{} Aborting the run", deploymentId, error);
-      try {
-         eb.send(Feeds.RESPONSE, new ErrorMessage(deploymentId, runId, error, true));
-      } catch (RuntimeException e) {
-         // The abort notification cannot be encoded either, so nothing we put on the bus reaches the
+      messenger.send(Feeds.RESPONSE, new ErrorMessage(deploymentId, runId, error, true), e -> {
+         // The abort notification cannot be encoded either, so nothing we put on the wire reaches the
          // controller. Leaving the cluster is the signal that is left: ControllerVerticle.nodeLeft marks the
          // agent failed and stops the run.
          log.error("{} Cannot report the failure over the event bus; leaving the cluster instead", deploymentId, e);
          Hyperfoil.shutdownVertx(vertx);
-      }
+      });
    }
 
    private String agentControlAddress(String vertxDeploymentId) {
       return "__hyperfoil.agent." + runId + "." + name + "." + nodeId + "." + vertxDeploymentId;
    }
 
-   private void handleAgentControlMessage(Message<Object> message, AgentControlMessage controlMessage) {
+   private void handleAgentControlMessage(IncomingMessage message, AgentControlMessage controlMessage) {
       log.info("handleAgentControlMessage received command: {} for agent {}, runner is null: {}", controlMessage.command(),
             deploymentId, runner == null);
       switch (controlMessage.command()) {
@@ -165,7 +151,7 @@ public class AgentVerticle extends AbstractVerticle {
                message.reply("OK");
             } catch (Throwable e) {
                log.error("Failed to initialize agent", e);
-               message.fail(1, Util.explainCauses(e));
+               message.fail(Util.explainCauses(e));
             }
             break;
          case STOP:
@@ -182,7 +168,7 @@ public class AgentVerticle extends AbstractVerticle {
                      } else {
                         // Must not reply with the Throwable itself: there is no codec for it, so on a
                         // clustered bus the reply would throw here and the controller would never hear back.
-                        message.fail(1, Util.explainCauses(result.cause()));
+                        message.fail(Util.explainCauses(result.cause()));
                      }
                   } catch (Throwable e) {
                      log.error("Cannot acknowledge the agent stop", e);
@@ -218,7 +204,7 @@ public class AgentVerticle extends AbstractVerticle {
                }
             } catch (Throwable e) {
                log.error("Exception thrown when stopping the agent", e);
-               message.fail(1, Util.explainCauses(e));
+               message.fail(Util.explainCauses(e));
             }
             break;
          case LIST_SESSIONS:
@@ -234,7 +220,7 @@ public class AgentVerticle extends AbstractVerticle {
                message.reply(sessions);
             } catch (Throwable e) {
                log.error("Exception thrown when listing sessions", e);
-               message.fail(1, Util.explainCauses(e));
+               message.fail(Util.explainCauses(e));
             }
             break;
          case LIST_CONNECTIONS:
@@ -243,14 +229,14 @@ public class AgentVerticle extends AbstractVerticle {
                message.reply(runner.listConnections());
             } catch (Throwable e) {
                log.error("Exception thrown when listing connections", e);
-               message.fail(1, Util.explainCauses(e));
+               message.fail(Util.explainCauses(e));
             }
             break;
       }
    }
 
-   private MessageConsumer<Object> listenOnControl() {
-      return eb.consumer(Feeds.control(runId), message -> {
+   private Subscription listenOnControl() {
+      return messenger.onMessage(Feeds.control(runId), message -> {
          PhaseControlMessage controlMessage = (PhaseControlMessage) message.body();
          if (log.isDebugEnabled()) {
             log.debug("Received command: {}", controlMessage.command());
@@ -302,13 +288,13 @@ public class AgentVerticle extends AbstractVerticle {
 
       log.info("Creating SimulationRunner for {}", agentId);
       runner = new SimulationRunner(benchmark, runId, agentId,
-            error -> EventBusSend.send(eb, Feeds.RESPONSE, new ErrorMessage(deploymentId, runId, error, false),
+            error -> messenger.send(Feeds.RESPONSE, new ErrorMessage(deploymentId, runId, error, false),
                   e -> abortRun("a run error report", e)));
       controlFeedConsumer = listenOnControl();
-      requestStatsSender = new RequestStatsSender(benchmark, eb, deploymentId, runId, this::abortRun);
+      requestStatsSender = new RequestStatsSender(benchmark, messenger, deploymentId, runId, this::abortRun);
       statisticsCountDown = new CountDown(1);
-      sessionStatsSender = new SessionStatsSender(eb, deploymentId, runId, this::abortRun);
-      connectionStatsSender = new ConnectionStatsSender(eb, deploymentId, runId, this::abortRun);
+      sessionStatsSender = new SessionStatsSender(messenger, deploymentId, runId, this::abortRun);
+      connectionStatsSender = new ConnectionStatsSender(messenger, deploymentId, runId, this::abortRun);
 
       runner.setControllerListener((phase, status, sessionLimitExceeded, error, globalData) -> {
          log.debug("{} changed phase {} to {}", deploymentId, phase, status);
@@ -327,7 +313,7 @@ public class AgentVerticle extends AbstractVerticle {
                requestStatsSender.sendPhaseComplete(phase, statisticsCountDown);
                log.debug("Finish sending remaining statistics when status={}", status);
             }
-            EventBusSend.request(eb, Feeds.RESPONSE, new PhaseChangeMessage(deploymentId, runId, phase.name(), status,
+            messenger.request(Feeds.RESPONSE, new PhaseChangeMessage(deploymentId, runId, phase.name(), status,
                   sessionLimitExceeded, cpuUsage, error, globalData)).onComplete(ar -> {
                      if (ar.succeeded()) {
                         future.complete(null);
@@ -358,10 +344,10 @@ public class AgentVerticle extends AbstractVerticle {
 
       runner.openConnections(vertx::executeBlocking, result -> {
          if (result.succeeded()) {
-            EventBusSend.send(eb, Feeds.RESPONSE, new AgentReadyMessage(deploymentId, runId),
+            messenger.send(Feeds.RESPONSE, new AgentReadyMessage(deploymentId, runId),
                   e -> abortRun("the agent-ready notification", e));
          } else {
-            EventBusSend.send(eb, Feeds.RESPONSE, new ErrorMessage(deploymentId, runId, result.cause(), true),
+            messenger.send(Feeds.RESPONSE, new ErrorMessage(deploymentId, runId, result.cause(), true),
                   e -> abortRun("the connection-failure report", e));
          }
       });
