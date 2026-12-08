@@ -44,7 +44,6 @@ import io.hyperfoil.clustering.messages.AgentControlMessage;
 import io.hyperfoil.clustering.messages.AgentHello;
 import io.hyperfoil.clustering.messages.AgentReadyMessage;
 import io.hyperfoil.clustering.messages.AgentStatusMessage;
-import io.hyperfoil.clustering.messages.AuxiliaryHello;
 import io.hyperfoil.clustering.messages.ConnectionStatsMessage;
 import io.hyperfoil.clustering.messages.DelayStatsCompletionMessage;
 import io.hyperfoil.clustering.messages.ErrorMessage;
@@ -138,11 +137,6 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
          try {
             if (message.body() instanceof AgentHello) {
                handleAgentHello(message, (AgentHello) message.body());
-            } else if (message.body() instanceof AuxiliaryHello) {
-               AuxiliaryHello hello = (AuxiliaryHello) message.body();
-               log.info("Noticed auxiliary {} (node {}, {})", hello.name(), hello.nodeId(), hello.deploymentId());
-               String nodeId = ((VertxInternal) vertx).clusterManager().getNodeId();
-               message.reply(nodeId);
             } else {
                log.error("Unknown message on discovery feed! {}", message.body());
             }
