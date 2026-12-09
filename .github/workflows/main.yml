@@ -99,7 +99,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: tests_logs
+          name: tests_logs-${{ matrix.os }}-jdk${{ matrix.java }}
           path: |
             */target/surefire-reports/*
             test-suite/target/hyperfoil/*.log
