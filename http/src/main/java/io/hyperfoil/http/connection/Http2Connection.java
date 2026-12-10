@@ -369,23 +369,15 @@ class Http2Connection extends Http2EventAdapter implements HttpConnection {
       public void onRstStreamRead(ChannelHandlerContext ctx, int streamId, long errorCode) {
          HttpRequest request = streams.get(streamId);
          if (request != null) {
-            HttpResponseHandlers handlers = request.handlers();
             if (!request.isCompleted()) {
-               request.enter();
-               try {
-                  // TODO: maybe add a specific handler because we don't need to terminate other streams
-                  handlers.handleThrowable(request, new IOException("HTTP2 stream was reset"));
-               } catch (SessionStopException e) {
-                  if (streams.remove(streamId) == request) {
-                     tryReleaseToPool();
-                  }
-                  throw e;
-               } finally {
-                  request.exit();
-               }
-               request.session.proceed();
+               // Use request.cancel() so that any SessionStopException from the handlers is
+               // caught instead of reaching the Netty pipeline. Propagating it to the pipeline
+               // would close the entire (possibly shared) HTTP/2 connection and abort other
+               // active streams; a stream reset must fail only this request.
+               request.cancel(new IOException("HTTP2 stream was reset"));
+            } else {
+               request.release();
             }
-            request.release();
             if (streams.remove(streamId) == request) {
                tryReleaseToPool();
             }
@@ -403,6 +395,12 @@ class Http2Connection extends Http2EventAdapter implements HttpConnection {
                      log.trace("Completed response on {}", this);
                   }
                } catch (SessionStopException e) {
+                  // handleEnd marks the request as completed in its finally block, but does not
+                  // return it to the pool. Rethrowing SessionStopException skips the normal
+                  // release after this block, so we must release it here:
+                  // - if session.stop() was called, the session reset already released it (no-op);
+                  // - if SessionStopException was thrown directly, this returns it to the pool.
+                  request.release();
                   if (streams.remove(streamId) == request) {
                      tryReleaseToPool();
                   }
