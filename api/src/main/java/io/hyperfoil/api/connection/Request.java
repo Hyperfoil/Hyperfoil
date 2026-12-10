@@ -29,8 +29,15 @@ public abstract class Request implements Callable<Void>, GenericFutureListener<F
    Request prevTimeout;
    Request nextTimeout;
    long timeoutDeadline;
-   private Connection connection;
-   private Status status = Status.IDLE;
+   // Attached on the connection's event loop when the request is sent; nulled by setCompleted() from
+   // either executor (inline completion on the connection's event loop, session reset on the session's
+   // executor). Read from both executors, so volatile keeps the reads well-defined when they differ.
+   private volatile Connection connection;
+   // Both threads write and read this field: the session thread sets RUNNING when starting a
+   // request and updates status on session reset; the connection thread sets COMPLETING,
+   // COMPLETED, and IDLE during normal response completion. Both threads also read status to
+   // check request state, so volatile keeps cross-thread reads up to date when they differ.
+   private volatile Status status = Status.IDLE;
    private Result result = Result.VALID;
 
    public Request(Session session) {
@@ -43,6 +50,10 @@ public abstract class Request implements Callable<Void>, GenericFutureListener<F
    @Override
    public Void call() {
       int uniqueId = session == null ? -1 : session.uniqueId();
+      // Read once: while this timeout runs on the session thread, a completion on the connection
+      // thread can set this.connection to null. Using one local copy ensures the log, null check,
+      // and close() all see the same value.
+      Connection connection = this.connection;
       log.warn("#{} Request timeout, closing connection {}", uniqueId, connection);
       cancelTimeout();
       if (status != Status.COMPLETED) {
@@ -170,6 +181,12 @@ public abstract class Request implements Callable<Void>, GenericFutureListener<F
       // It doesn't make sense to throw any exceptions from this method
       // since DefaultPromise.notifyListener0 would swallow them with a warning.
       if (!future.isSuccess()) {
+         // Read once: this runs on the connection's thread, and the session reset can set
+         // this.connection to null from the session's thread at any moment. The check and
+         // connection.close() must use the same value.
+         // TODO (request generation): late write-failure listener can close the wrong connection
+         // after request recycling - https://github.com/Hyperfoil/Hyperfoil/issues/1024
+         Connection connection = this.connection;
          log.error("Failed to write request {} to {}", this, connection);
          if (connection != null) {
             connection.close();
