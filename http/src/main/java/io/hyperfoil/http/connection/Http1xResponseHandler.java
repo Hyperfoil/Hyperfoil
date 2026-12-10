@@ -546,6 +546,12 @@ public class Http1xResponseHandler extends BaseResponseHandler {
                log.trace("Completed response on {}", this);
             }
          } catch (SessionStopException e) {
+            // handleEnd marks the request as completed in its finally block, but does not return
+            // it to the pool. Rethrowing SessionStopException skips the normal release at the end
+            // of onCompletion, so we must release it here:
+            // - if session.stop() was called, the session reset already released it (no-op here);
+            // - if SessionStopException was thrown directly, this returns the request to the pool.
+            request.release();
             if (connection.removeRequest(0, request)) {
                ((Http1xConnection) connection).releasePoolAndPulse();
             }
