@@ -47,18 +47,23 @@ public abstract class BaseResponseHandler extends ChannelInboundHandlerAdapter {
       // When the request times out it is marked as completed and handlers are removed
       // but the connection is not closed automatically.
       if (request != null && !request.isCompleted()) {
-         int readerIndex = data.readerIndex();
-         HttpResponseHandlers handlers = request.handlers();
-         request.enter();
-         try {
-            handlers.handleRawResponse(request, data, data.readerIndex(), data.readableBytes(), isLastPart);
-         } finally {
-            request.exit();
-         }
-         request.session.proceed();
-         if (data.readerIndex() != readerIndex) {
-            // TODO: maybe we could just reset the reader index?
-            throw new IllegalStateException("Handler has changed readerIndex on the buffer!");
+         if (request.handlers().requiresHandlingRawResponse(request)) {
+            int readerIndex = data.readerIndex();
+            HttpResponseHandlers handlers = request.handlers();
+            request.enter();
+            try {
+               handlers.handleRawResponse(request, data, data.readerIndex(), data.readableBytes(), isLastPart);
+            } finally {
+               request.exit();
+            }
+            request.session.proceed();
+            if (data.readerIndex() != readerIndex) {
+               // TODO: maybe we could just reset the reader index?
+               throw new IllegalStateException("Handler has changed readerIndex on the buffer!");
+            }
+         } else {
+            // no raw-bytes handlers to invoke but the session still gets a chance to continue
+            request.session.proceed();
          }
       }
    }

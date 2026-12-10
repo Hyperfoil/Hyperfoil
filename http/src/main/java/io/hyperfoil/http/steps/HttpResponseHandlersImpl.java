@@ -91,6 +91,11 @@ public class HttpResponseHandlersImpl implements HttpResponseHandlers, Serializa
    }
 
    @Override
+   public boolean requiresHandlingRawResponse(HttpRequest request) {
+      return rawBytesHandlers != null && rawBytesHandlers.length > 0;
+   }
+
+   @Override
    public void handleStatus(HttpRequest request, int status, String reason) {
       Session session = request.session;
       if (request.isCompleted()) {

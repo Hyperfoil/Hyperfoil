@@ -15,4 +15,12 @@ public interface HttpResponseHandlers extends ResponseHandlers<HttpRequest> {
    void handleRawRequest(HttpRequest request, ByteBuf data, int offset, int length);
 
    void handleRawResponse(HttpRequest request, ByteBuf data, int offset, int length, boolean isLastPart);
+
+   /**
+    * @return {@code true} if the handlers process raw (unparsed) response bytes; when this returns
+    *         {@code false} the raw response data does not have to be delivered to the handlers.
+    */
+   default boolean requiresHandlingRawResponse(HttpRequest request) {
+      return true;
+   }
 }
