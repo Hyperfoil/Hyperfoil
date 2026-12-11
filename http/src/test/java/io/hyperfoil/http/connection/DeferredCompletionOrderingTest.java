@@ -119,9 +119,8 @@ public class DeferredCompletionOrderingTest {
          }
 
          @Override
-         public void close() {
-            // the reset cancels the in-flight request by closing its connection; this bare test
-            // connection has no channel behind it and nothing to close
+         public void closeIfInFlight(HttpRequest req) {
+            // Bare test connection without a real channel; nothing to close.
          }
 
          @Override

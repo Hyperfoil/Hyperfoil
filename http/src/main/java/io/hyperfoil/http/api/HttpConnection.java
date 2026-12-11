@@ -26,6 +26,13 @@ public interface HttpConnection extends Connection {
 
    boolean removeRequest(int streamId, HttpRequest request);
 
+   /**
+    * Closes this connection only if the given request is still in flight on it. Used when
+    * resetting a session with active requests: the connection may have already finished the
+    * request and returned to the pool, where another session can reuse it.
+    */
+   void closeIfInFlight(HttpRequest request);
+
    boolean isSecure();
 
    HttpVersion version();
