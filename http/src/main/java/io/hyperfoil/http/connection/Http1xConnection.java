@@ -244,6 +244,13 @@ class Http1xConnection extends ChannelDuplexHandler implements HttpConnection {
    }
 
    @Override
+   public void closeIfInFlight(HttpRequest request) {
+      if (inflights.contains(request)) {
+         close();
+      }
+   }
+
+   @Override
    public void setClosed() {
       status = Status.CLOSED;
    }

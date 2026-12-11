@@ -7,6 +7,7 @@ import io.hyperfoil.api.collection.LimitedPool;
 import io.hyperfoil.api.config.Scenario;
 import io.hyperfoil.api.session.Session;
 import io.hyperfoil.core.data.LimitedPoolResource;
+import io.hyperfoil.http.api.HttpConnection;
 import io.hyperfoil.http.api.HttpRequest;
 
 public class HttpRequestPool extends LimitedPoolResource<HttpRequest> {
@@ -56,8 +57,13 @@ public class HttpRequestPool extends LimitedPoolResource<HttpRequest> {
                log.trace("Canceling request {} to {}", request, request.connection());
             }
             request.setCompleting();
-            if (request.connection() != null) {
-               request.connection().close();
+            // Close the connection only if this request is still in flight on it: once the
+            // connection's event loop finishes the request and returns the connection to the pool,
+            // another session may reuse it.
+            // Read the field once so the null check and method call use the same reference.
+            HttpConnection connection = request.connection();
+            if (connection != null) {
+               connection.closeIfInFlight(request);
             }
             if (!request.isCompleted()) {
                // Connection.close() cancels everything in flight but if this is called

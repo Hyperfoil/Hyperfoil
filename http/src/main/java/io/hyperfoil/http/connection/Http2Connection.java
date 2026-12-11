@@ -241,6 +241,16 @@ class Http2Connection extends Http2EventAdapter implements HttpConnection {
       throw new UnsupportedOperationException();
    }
 
+   // Note: This closes the entire HTTP/2 connection and all active streams, including streams
+   // from other sessions on shared connections (SHARED_POOL / SESSION_POOLS). This matches the
+   // existing session-reset behavior; resetting only this stream would be finer-grained.
+   @Override
+   public void closeIfInFlight(HttpRequest request) {
+      if (streams.containsValue(request)) {
+         close();
+      }
+   }
+
    @Override
    public void setClosed() {
       status = Status.CLOSED;
