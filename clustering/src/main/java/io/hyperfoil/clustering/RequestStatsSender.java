@@ -10,23 +10,23 @@ import io.hyperfoil.api.config.Phase;
 import io.hyperfoil.api.statistics.StatisticsSnapshot;
 import io.hyperfoil.clustering.messages.PhaseStatsCompleteMessage;
 import io.hyperfoil.clustering.messages.RequestStatsMessage;
+import io.hyperfoil.clustering.messenger.Messenger;
 import io.hyperfoil.core.impl.statistics.StatisticsCollector;
 import io.hyperfoil.core.util.CountDown;
-import io.vertx.core.eventbus.EventBus;
 
 public class RequestStatsSender extends StatisticsCollector {
    private static final Logger log = LogManager.getLogger(RequestStatsSender.class);
 
    private final String address;
    private final String runId;
-   private final EventBus eb;
+   private final Messenger messenger;
    private final BiConsumer<String, Throwable> abort;
    private final StatisticsConsumer sendStats = this::sendStats;
 
-   public RequestStatsSender(Benchmark benchmark, EventBus eb, String address, String runId,
+   public RequestStatsSender(Benchmark benchmark, Messenger messenger, String address, String runId,
          BiConsumer<String, Throwable> abort) {
       super(benchmark);
-      this.eb = eb;
+      this.messenger = messenger;
       this.address = address;
       this.runId = runId;
       this.abort = abort;
@@ -44,7 +44,7 @@ public class RequestStatsSender extends StatisticsCollector {
          // (on a local eventbus we'd have to do a copy in transform() anyway)
          StatisticsSnapshot copy = statistics.clone();
          countDown.increment();
-         EventBusSend.request(eb, Feeds.STATS, new RequestStatsMessage(address, runId, phase.id(), stepId, metric, copy),
+         messenger.request(Feeds.STATS, new RequestStatsMessage(address, runId, phase.id(), stepId, metric, copy),
                e -> abort.accept("statistics for " + phase.name() + "/" + stepId + "/" + metric, e))
                .onComplete(reply -> countDown.countDown());
       }
@@ -57,18 +57,18 @@ public class RequestStatsSender extends StatisticsCollector {
          }
 
          countDown.increment();
-         EventBusSend.request(eb, Feeds.STATS, new RequestStatsMessage(address, runId, phaseAndStepId >> 16, -1, null, null),
+         messenger.request(Feeds.STATS, new RequestStatsMessage(address, runId, phaseAndStepId >> 16, -1, null, null),
                e -> abort.accept("the statistics terminator for phase " + phases[phaseAndStepId >> 16].name(), e))
                .onComplete(reply -> countDown.countDown());
       }
       if (phase == null) {
          // TODO: it would be better to not send this for those phases that are already complete
          for (Phase p : phases) {
-            EventBusSend.request(eb, Feeds.STATS, new PhaseStatsCompleteMessage(address, runId, p.name()),
+            messenger.request(Feeds.STATS, new PhaseStatsCompleteMessage(address, runId, p.name()),
                   e -> abort.accept("the stats-complete notice for phase " + p.name(), e));
          }
       } else {
-         EventBusSend.request(eb, Feeds.STATS, new PhaseStatsCompleteMessage(address, runId, phase.name()),
+         messenger.request(Feeds.STATS, new PhaseStatsCompleteMessage(address, runId, phase.name()),
                e -> abort.accept("the stats-complete notice for phase " + phase.name(), e));
       }
    }

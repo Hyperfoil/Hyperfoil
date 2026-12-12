@@ -53,6 +53,10 @@ import io.hyperfoil.clustering.messages.PhaseStatsCompleteMessage;
 import io.hyperfoil.clustering.messages.RequestStatsMessage;
 import io.hyperfoil.clustering.messages.SessionStatsMessage;
 import io.hyperfoil.clustering.messages.StatsMessage;
+import io.hyperfoil.clustering.messenger.EventBusMessenger;
+import io.hyperfoil.clustering.messenger.IncomingMessage;
+import io.hyperfoil.clustering.messenger.Messenger;
+import io.hyperfoil.clustering.messenger.RemoteFailureException;
 import io.hyperfoil.clustering.util.PersistenceUtil;
 import io.hyperfoil.controller.CsvWriter;
 import io.hyperfoil.controller.JsonLoader;
@@ -74,22 +78,15 @@ import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
-import io.vertx.core.eventbus.DeliveryOptions;
-import io.vertx.core.eventbus.EventBus;
-import io.vertx.core.eventbus.Message;
-import io.vertx.core.eventbus.ReplyException;
-import io.vertx.core.internal.VertxInternal;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
-import io.vertx.core.spi.cluster.ClusterManager;
-import io.vertx.core.spi.cluster.NodeListener;
 
-public class ControllerVerticle extends AbstractVerticle implements NodeListener {
+public class ControllerVerticle extends AbstractVerticle {
    private static final Logger log = LogManager.getLogger(ControllerVerticle.class);
    private static final int MAX_IN_MEMORY_RUNS = Properties.getInt(Properties.MAX_IN_MEMORY_RUNS, 20);
    static final String DEFAULT_STATS_JSON = "all.json";
 
-   private EventBus eb;
+   private Messenger messenger;
    private ControllerServer server;
    private Deployer deployer;
    private final AtomicInteger runIds = new AtomicInteger();
@@ -102,7 +99,7 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
    @Override
    public void init(Vertx vertx, Context context) {
       super.init(vertx, context);
-      eb = vertx.eventBus();
+      messenger = new EventBusMessenger(vertx);
    }
 
    @Override
@@ -131,7 +128,7 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
       //noinspection ResultOfMethodCallIgnored
       Controller.HOOKS_DIR.resolve("post").toFile().mkdirs();
 
-      eb.consumer(Feeds.DISCOVERY, message -> {
+      messenger.onMessage(Feeds.DISCOVERY, message -> {
          // Whoever sends a hello waits for the reply; an exception here would only leave it to time out, with
          // nothing in the log. Failing the reply gets the reason to the agent, which logs it and says hello again.
          try {
@@ -142,11 +139,11 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
             }
          } catch (Throwable e) {
             log.error("Failed to process discovery message {}", message.body(), e);
-            message.fail(1, Util.explainCauses(e));
+            message.fail(Util.explainCauses(e));
          }
       });
 
-      eb.consumer(Feeds.RESPONSE, message -> {
+      messenger.onMessage(Feeds.RESPONSE, message -> {
          // The agent sends these with request() and waits for the reply
          try {
             AgentStatusMessage msg = (AgentStatusMessage) message.body();
@@ -183,11 +180,11 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
             message.reply("OK");
          } catch (Throwable e) {
             log.error("Failed to process agent status message {}", message.body(), e);
-            message.fail(1, Util.explainCauses(e));
+            message.fail(Util.explainCauses(e));
          }
       });
 
-      eb.consumer(Feeds.STATS, message -> {
+      messenger.onMessage(Feeds.STATS, message -> {
          // The agent sends these with request() and counts the replies down before it acknowledges STOP,
          // so every path must answer - otherwise the agent hangs until the event bus reply timeout expires.
          try {
@@ -278,7 +275,7 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
             message.reply("OK");
          } catch (Throwable e) {
             log.error("Failed to process stats message {}", message.body(), e);
-            message.fail(1, Util.explainCauses(e));
+            message.fail(Util.explainCauses(e));
          }
       });
 
@@ -295,10 +292,7 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
                   "Hyperfoil is running in clustered mode but it couldn't load deployer '" + Controller.DEPLOYER + "'");
          }
 
-         if (vertx instanceof VertxInternal) {
-            ClusterManager clusterManager = ((VertxInternal) vertx).clusterManager();
-            clusterManager.nodeListener(this);
-         }
+         messenger.onNodeLeft(this::nodeLeft);
       }
 
       if (!Controller.BENCHMARK_DIR.toFile().exists() && !Controller.BENCHMARK_DIR.toFile().mkdirs()) {
@@ -328,32 +322,20 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
       }
    }
 
-   /**
-    * Whether the clustered event bus can currently route to the agent's node. Returns true when we are not
-    * clustered at all, as then the agent shares this JVM's event bus.
-    */
-   private boolean canReachNode(String nodeId) {
-      if (!vertx.isClustered() || !(vertx instanceof VertxInternal)) {
-         return true;
-      }
-      ClusterManager clusterManager = ((VertxInternal) vertx).clusterManager();
-      return clusterManager == null || clusterManager.getNodes().contains(nodeId);
-   }
-
-   private void handleAgentHello(Message<Object> message, AgentHello hello) {
+   private void handleAgentHello(IncomingMessage message, AgentHello hello) {
       log.info("Received AgentHello from {} (nodeId={}, deploymentId={}, runId={})", hello.name(), hello.nodeId(),
             hello.deploymentId(), hello.runId());
       String runId = hello.runId();
       Run run = runs.get(runId);
       if (run == null) {
          log.error("Unknown run ID {}", runId);
-         message.fail(1, "Unknown run ID");
+         message.fail("Unknown run ID");
          return;
       }
       AgentInfo agentInfo = run.agents.stream().filter(a -> a.name.equals(hello.name())).findAny().orElse(null);
       if (agentInfo == null) {
          log.error("Unknown agent {} ({}/{})", hello.name(), hello.nodeId(), hello.deploymentId());
-         message.fail(1, "Unknown agent");
+         message.fail("Unknown agent");
          return;
       }
       log.info("Agent {} status before: {}, runId={}", hello.name(), agentInfo.status, runId);
@@ -362,14 +344,14 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
          message.reply("Ignoring");
          return;
       }
-      if (!canReachNode(hello.nodeId())) {
+      if (!messenger.canReach(hello.nodeId())) {
          // The hello proves the agent can reach us, but not that we can reach the agent: right after a
          // cluster merge our cluster manager may not list the agent's node yet, and sending to its control
          // address would fail with NO_HANDLERS. Reject the registration; the agent re-sends hello every
          // second, and the deployment timeout still fails the run if the node never shows up.
          log.info("Agent {} is not reachable yet (node {} is not in our cluster view), waiting for it to say hello again",
                hello.name(), hello.nodeId());
-         message.fail(1, "Agent node is not in the controller's cluster view yet");
+         message.fail("Agent node is not in the controller's cluster view yet");
          return;
       }
       log.debug("Registering agent {} ({}/{})", hello.name(), hello.nodeId(), hello.deploymentId());
@@ -423,14 +405,11 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
       runSimulation(run);
    }
 
-   @Override
-   public void nodeAdded(String nodeID) {
-   }
-
-   @Override
-   public void nodeLeft(String nodeID) {
-      // The cluster manager calls this from its own notification thread, while runs, agents and errors
-      // are only touched on the event loop.
+   /**
+    * Called by the messenger when a node leaves the cluster. The messenger invokes this on its notification
+    * thread, while runs, agents and errors are only touched on the event loop, so hop first.
+    */
+   void nodeLeft(String nodeID) {
       context.runOnContext(nil -> {
          for (Run run : runs.values()) {
             if (run.terminateTime.future().isComplete()) {
@@ -679,27 +658,25 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
             log.error("{} Agent {}({}) already initializing, status is {}!", run.id, agent.name, agent.deploymentId,
                   agent.status);
          } else {
-            // Session allocation and the initialization GC can exceed the event bus's default timeout.
-            EventBusSend.request(eb, agent.deploymentId,
+            // Session allocation and the initialization GC can exceed the transport's default timeout.
+            messenger.request(agent.deploymentId,
                   new AgentControlMessage(AgentControlMessage.Command.INITIALIZE, agent.id, run.benchmark),
-                  new DeliveryOptions().setSendTimeout(Controller.AGENT_INIT_TIMEOUT))
+                  Controller.AGENT_INIT_TIMEOUT)
                   .onComplete(reply -> {
+                     if (reply.succeeded()) {
+                        log.debug("{} Agent {}({}) was initialized.", run.id, agent.name, agent.deploymentId);
+                        return;
+                     }
                      Throwable cause;
-                     if (reply.failed()) {
+                     if (reply.cause() instanceof RemoteFailureException remoteFailure) {
+                        cause = new BenchmarkExecutionException(remoteFailure.getMessage());
+                        log.error("{} Agent {}({}) failed to initialize", run.id, agent.name, agent.deploymentId);
+                        log.error("Failure thrown on the agent node (see agent log for details): {}",
+                              remoteFailure.getMessage());
+                     } else {
                         cause = reply.cause();
                         log.error("{} Agent {}({}) failed to initialize", run.id, agent.name, agent.deploymentId);
                         log.error("Failure thrown on the controller (this node): ", cause);
-                     } else {
-                        Message<Object> message = reply.result();
-                        if (message.body() instanceof ReplyException) {
-                           String msg = ((ReplyException) message.body()).getMessage();
-                           log.error("{} Agent {}({}) failed to initialize", run.id, agent.name, agent.deploymentId);
-                           log.error("Failure thrown on the agent node (see agent log for details): {}", msg);
-                           cause = new BenchmarkExecutionException(msg);
-                        } else {
-                           log.debug("{} Agent {}({}) was initialized.", run.id, agent.name, agent.deploymentId);
-                           return;
-                        }
                      }
                      agent.status = AgentInfo.Status.FAILED;
                      run.errors.add(new Run.Error(agent, cause));
@@ -754,20 +731,20 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
       for (ControllerPhase phase : run.phases.values()) {
          if (phase.status() == ControllerPhase.Status.RUNNING
                && phase.absoluteStartTime() + phase.definition().duration() <= now) {
-            EventBusSend.publish(eb, Feeds.control(run.id),
+            messenger.publish(Feeds.control(run.id),
                   new PhaseControlMessage(PhaseControlMessage.Command.FINISH, phase.definition().name, null),
                   e -> abortRun(run, "FINISH for phase " + phase.definition().name, e));
             phase.status(run.id, ControllerPhase.Status.FINISHING);
          }
          if (phase.status() == ControllerPhase.Status.FINISHED) {
             if (phase.definition().maxDuration() >= 0 && phase.absoluteStartTime() + phase.definition().maxDuration() <= now) {
-               EventBusSend.publish(eb, Feeds.control(run.id),
+               messenger.publish(Feeds.control(run.id),
                      new PhaseControlMessage(PhaseControlMessage.Command.TERMINATE, phase.definition().name, null),
                      e -> abortRun(run, "TERMINATE for phase " + phase.definition().name, e));
                phase.status(run.id, ControllerPhase.Status.TERMINATING);
             } else if (phase.definition().terminateAfterStrict().stream().map(run.phases::get)
                   .allMatch(p -> p.status().isTerminated())) {
-               EventBusSend.publish(eb, Feeds.control(run.id),
+               messenger.publish(Feeds.control(run.id),
                      new PhaseControlMessage(PhaseControlMessage.Command.TRY_TERMINATE, phase.definition().name, null),
                      e -> abortRun(run, "TRY_TERMINATE for phase " + phase.definition().name, e));
             }
@@ -779,7 +756,7 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
          if (!newGlobalData.isEmpty()) {
             run.newGlobalData = new HashMap<>();
          }
-         EventBusSend.publish(eb, Feeds.control(run.id),
+         messenger.publish(Feeds.control(run.id),
                new PhaseControlMessage(PhaseControlMessage.Command.RUN, phase.definition().name, newGlobalData),
                e -> abortRun(run, "RUN for phase " + phase.definition().name, e));
          phase.absoluteStartTime(now);
@@ -846,25 +823,28 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
             continue;
          }
          agent.status = AgentInfo.Status.STOPPING;
-         EventBusSend.request(eb, agent.deploymentId, new AgentControlMessage(AgentControlMessage.Command.STOP, agent.id, null))
+         messenger.request(agent.deploymentId, new AgentControlMessage(AgentControlMessage.Command.STOP, agent.id, null))
                .onComplete(reply -> {
-                  if (reply.succeeded() && !(reply.result() instanceof Throwable)) {
+                  if (reply.succeeded()) {
                      agent.status = AgentInfo.Status.STOPPED;
                      log.info("Agent {}/{} stopped successfully.", agent.name, agent.deploymentId);
                   } else {
                      agent.status = AgentInfo.Status.FAILED;
                      log.error("Agent {}/{} failed to stop", agent.name, agent.deploymentId);
-                     Throwable cause;
-                     if (reply.result() instanceof Throwable) {
-                        cause = (Throwable) reply.result();
-                        log.error("Failure thrown on the agent node (see agent log for details): ", cause);
+                     Throwable cause = reply.cause();
+                     if (cause instanceof RemoteFailureException remoteFailure) {
+                        log.error("Failure thrown on the agent node (see agent log for details): {}",
+                              remoteFailure.getMessage());
+                        // Record the agent's reason in the message like INITIALIZE does: info.json and the
+                        // CLI serialize only the message, so nesting the reason as a cause would lose it.
+                        run.errors.add(new Run.Error(agent,
+                              new BenchmarkExecutionException("Agent failed to stop: " + remoteFailure.getMessage())));
                      } else {
-                        cause = reply.cause();
                         log.error("Failure thrown on the controller (this node): ", cause);
+                        // Record it, not just log it: otherwise info.json shows no error for this agent.
+                        run.errors.add(new Run.Error(agent,
+                              new BenchmarkExecutionException("Agent failed to stop", cause)));
                      }
-                     // Record it, not just log it: otherwise info.json shows no error for this agent.
-                     run.errors.add(new Run.Error(agent,
-                           new BenchmarkExecutionException("Agent failed to stop", cause)));
                   }
                   // Either branch above is terminal. Check if all are stopped
                   completeRunIfAllAgentsStoppedOrFailed(run);
@@ -1080,7 +1060,7 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
                   entry.getValue().status(run.id, ControllerPhase.Status.CANCELLED);
                } else {
                   entry.getValue().status(run.id, ControllerPhase.Status.TERMINATING);
-                  EventBusSend.publish(eb, Feeds.control(run.id),
+                  messenger.publish(Feeds.control(run.id),
                         new PhaseControlMessage(PhaseControlMessage.Command.TERMINATE, entry.getKey(), null),
                         e -> abortRun(run, "TERMINATE for phase " + entry.getKey(), e));
                }
@@ -1209,12 +1189,9 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
          if (result.failed()) {
             log.error("Agent {} failed listing sessions", agent, result.cause());
             sessionStateHandler.accept(agent, "");
-         } else if (result.result() instanceof Throwable) {
-            log.error("Agent {} has thrown an error while listing sessions", agent, (Throwable) result.result());
-            sessionStateHandler.accept(agent, "");
          } else {
             @SuppressWarnings("unchecked")
-            List<String> sessions = (List<String>) result.result().body();
+            List<String> sessions = (List<String>) result.result();
             for (String state : sessions) {
                sessionStateHandler.accept(agent, state);
             }
@@ -1228,12 +1205,9 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
          if (result.failed()) {
             log.error("Agent {} failed listing connections", agent, result.cause());
             connectionHandler.accept(agent, "");
-         } else if (result.result() instanceof Throwable) {
-            log.error("Agent {} has thrown an error while listing connections", agent, (Throwable) result.result());
-            connectionHandler.accept(agent, "");
          } else {
             @SuppressWarnings("unchecked")
-            List<String> connections = (List<String>) result.result().body();
+            List<String> connections = (List<String>) result.result();
             for (String state : connections) {
                connectionHandler.accept(agent, state);
             }
@@ -1242,7 +1216,7 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
    }
 
    private void invokeOnAgents(Run run, AgentControlMessage.Command command, Object param,
-         Handler<AsyncResult<Void>> completionHandler, BiConsumer<AgentInfo, AsyncResult<Message<Object>>> handler) {
+         Handler<AsyncResult<Void>> completionHandler, BiConsumer<AgentInfo, AsyncResult<Object>> handler) {
       AtomicInteger agentCounter = new AtomicInteger(1);
       for (AgentInfo agent : run.agents) {
          if (agent.status.ordinal() >= AgentInfo.Status.STOPPED.ordinal()) {
@@ -1250,7 +1224,7 @@ public class ControllerVerticle extends AbstractVerticle implements NodeListener
             continue;
          }
          agentCounter.incrementAndGet();
-         EventBusSend.request(eb, agent.deploymentId, new AgentControlMessage(command, agent.id, param)).onComplete(result -> {
+         messenger.request(agent.deploymentId, new AgentControlMessage(command, agent.id, param)).onComplete(result -> {
             if (result.failed()) {
                log.error("Failed to connect to agent {}", agent.name, result.cause());
                completionHandler.handle(Future.failedFuture(result.cause()));

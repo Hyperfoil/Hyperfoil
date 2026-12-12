@@ -243,6 +243,24 @@ public class ControllerLifecycleTest {
       assertEquals("Agent unexpectedly left the cluster.", run.errors.get(0).error.getMessage());
    }
 
+   /**
+    * A STOP the agent rejects must record the agent's reason like INITIALIZE does: info.json and the CLI
+    * serialize only the error message, so nesting the reason as a cause would lose it.
+    */
+   @Test
+   public void shouldRecordTheAgentReasonWhenItFailsToStop(@TempDir Path dir) throws Exception {
+      controller.init(vertx, vertx.getOrCreateContext());
+      Run run = runWithAgents(dir, AgentInfo.Status.READY);
+      run.agents.get(0).deploymentId = "stop-rejecting-agent";
+      controller.runs.put(run.id, run);
+      vertx.eventBus().consumer("stop-rejecting-agent", msg -> msg.fail(1, "sessions still active"));
+
+      runOnContextAndWait(() -> controller.stopSimulation(run));
+
+      awaitOnEventLoop("the stop failure to be recorded", () -> !run.errors.isEmpty());
+      assertEquals("Agent failed to stop: sessions still active", run.errors.get(0).error.getMessage());
+   }
+
    private Run runWithAgents(Path dir, AgentInfo.Status status) {
       Run run = new Run("0000000000000000", dir, Benchmark.forTesting());
       run.statsSupplier = () -> new StatisticsStore(run.benchmark, f -> {
