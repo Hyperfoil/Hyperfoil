@@ -239,7 +239,7 @@ public class ChunkedTransferTest extends BaseHttpScenarioTest {
                .body(fragmented -> (session, data, offset, length, isLastPart) -> {
                   String str = Util.toString(data, offset, length);
                   if (str.contains("\n")) {
-                     session.fail(new AssertionError(str));
+                     session.fail(new IllegalStateException(str));
                   }
                })
                .onCompletion(s -> counter.incrementAndGet());

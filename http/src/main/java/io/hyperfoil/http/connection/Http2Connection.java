@@ -432,8 +432,17 @@ class Http2Connection extends Http2EventAdapter implements HttpConnection {
       lastUsed = System.nanoTime();
       HttpConnectionPool pool = this.pool;
       if (pool != null) {
-         // If this connection was not available we make it available
-         pool.release(Http2Connection.this, inFlight() == maxStreams - 1 && !isClosed(), true);
+         // If this connection was not available we make it available.
+         // inFlight() also counts acquisitions that have not sent their request yet
+         // (aboutToSend); such connection is currently checked out of the pool and the
+         // pending send's afterRequestSent() will re-add it. Reporting it as became
+         // available here as well would enqueue it in the pool twice.
+         boolean becameAvailable = aboutToSend == 0 && inFlight() == maxStreams - 1 && !isClosed();
+         if (trace) {
+            log.trace("tryReleaseToPool: {} inFlight={}, aboutToSend={}, becameAvailable={}", this, inFlight(),
+                  aboutToSend, becameAvailable);
+         }
+         pool.release(this, becameAvailable, true);
          pool.pulse();
       }
    }

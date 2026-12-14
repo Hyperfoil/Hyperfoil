@@ -211,9 +211,14 @@ class Http1xConnection extends ChannelDuplexHandler implements HttpConnection {
       if (pool != null) {
          // Note: the pool might be already released if the completion handler
          // invoked another request which was served from cache.
-         boolean becameAvailable = inFlight() == pipeliningLimit - 1 && !isClosed();
+         // inFlight() also counts acquisitions that have not sent their request yet
+         // (aboutToSend); such connection is currently checked out of the pool and the
+         // pending send's afterRequestSent() will re-add it. Reporting it as became
+         // available here as well would enqueue it in the pool twice.
+         boolean becameAvailable = aboutToSend == 0 && inFlight() == pipeliningLimit - 1 && !isClosed();
          if (log.isTraceEnabled()) {
-            log.trace("releasePoolAndPulse: {} inFlight={}, becameAvailable={}", this, inFlight(), becameAvailable);
+            log.trace("releasePoolAndPulse: {} inFlight={}, aboutToSend={}, becameAvailable={}", this, inFlight(),
+                  aboutToSend, becameAvailable);
          }
          pool.release(this, becameAvailable, true);
          pool.pulse();
