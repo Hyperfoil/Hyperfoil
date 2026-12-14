@@ -272,7 +272,7 @@ public class HttpResponseHandlersImpl implements HttpResponseHandlers, Serializa
    }
 
    @Override
-   public void handleEnd(HttpRequest request, boolean executed) {
+   public void handleEnd(HttpRequest request, boolean executed, long responseTimestampNanos) {
       Session session = request.session;
       if (request.isCompleted()) {
          if (trace) {
@@ -289,7 +289,7 @@ public class HttpResponseHandlersImpl implements HttpResponseHandlers, Serializa
             request.setCompleting();
 
             if (executed) {
-               request.recordResponse(System.nanoTime());
+               request.recordResponse(responseTimestampNanos);
 
                if (headerHandlers != null) {
                   for (HeaderHandler handler : headerHandlers) {

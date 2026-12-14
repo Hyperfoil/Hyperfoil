@@ -415,9 +415,12 @@ class Http2Connection extends Http2EventAdapter implements HttpConnection {
          HttpRequest request = streams.get(streamId);
          if (request != null) {
             if (!request.isCompleted()) {
+               // Capture the timestamp when the response is fully parsed, before the completion handlers
+               // and stream bookkeeping below. The status, header and body handlers have already run.
+               long responseTimestampNanos = System.nanoTime();
                request.enter();
                try {
-                  request.handlers().handleEnd(request, true);
+                  request.handlers().handleEnd(request, true, responseTimestampNanos);
                   if (trace) {
                      log.trace("Completed response on {}", this);
                   }

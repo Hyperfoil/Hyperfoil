@@ -110,7 +110,8 @@ public class HttpRequest extends Request {
       HttpStats.addCacheHit(statistics(), this, this.session);
       enter();
       try {
-         handlers.handleEnd(this, false);
+         // The response comes from the cache, not from the network; the handlers do not use the timestamp.
+         handlers.handleEnd(this, false, 0L);
       } catch (SessionStopException e) {
          // ignore, other exceptions would propagate
       } finally {

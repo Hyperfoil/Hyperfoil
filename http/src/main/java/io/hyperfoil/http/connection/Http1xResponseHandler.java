@@ -539,9 +539,12 @@ public class Http1xResponseHandler extends BaseResponseHandler {
       boolean removed = false;
       // When previous handlers throw an error the request is already completed
       if (!request.isCompleted()) {
+         // Capture the timestamp when the response is fully parsed, before the completion handlers
+         // and connection bookkeeping below. The status, header and body handlers have already run.
+         long responseTimestampNanos = System.nanoTime();
          request.enter();
          try {
-            request.handlers().handleEnd(request, true);
+            request.handlers().handleEnd(request, true, responseTimestampNanos);
             if (trace) {
                log.trace("Completed response on {}", this);
             }
