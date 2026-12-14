@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.net.ssl.SSLException;
 
@@ -21,6 +22,7 @@ import io.hyperfoil.http.api.HttpConnection;
 import io.hyperfoil.http.api.HttpMethod;
 import io.hyperfoil.http.api.HttpRequest;
 import io.hyperfoil.http.api.HttpResponseHandlers;
+import io.hyperfoil.http.api.HttpVersion;
 import io.hyperfoil.http.config.Http;
 import io.hyperfoil.http.config.HttpBuilder;
 import io.hyperfoil.http.config.Protocol;
@@ -380,14 +382,213 @@ public class ConnectionPoolRaceConditionTest extends VertxBaseTest {
       });
    }
 
+   /**
+    * Scenario: a response completes while the connection has a pending acquisition.
+    *
+    * The session does not send the request inline in acquire's consumer - the send runs in a
+    * later task scheduled by session.proceed(). Until then the connection is checked out
+    * (aboutToSend == 1) with fewer requests on the wire than the pipelining limit. When a
+    * response on the same connection completes inside this window, releasePoolAndPulse()
+    * must not report the connection as "became available": the pending send's
+    * afterRequestSent() owns the re-add. Before the fix release() added the connection to
+    * the available deque and afterRequestSent() added it again; the duplicate entry let
+    * acquireNow() hand one connection to two consumers and made later releases trip
+    * {@code assert !available.contains(connection)}.
+    */
+   @Test
+   public void testResponseCompletionDuringPendingAcquireDoesNotDuplicateAvailable(VertxTestContext ctx) {
+      var checkpoint = ctx.checkpoint();
+      var reserved = new AtomicReference<HttpConnection>();
+
+      getClientPool(ctx, 1, 2).onComplete(result -> {
+         if (result.failed())
+            return;
+         HttpClientPool client = result.result();
+
+         SharedConnectionPool pool = (SharedConnectionPool) client.next();
+         pool.executor().execute(() -> {
+            Session session1 = SessionFactory.forTesting();
+            HttpRunData.initForTesting(session1);
+            HttpRequest request1 = HttpRequestPool.get(session1).acquire();
+            request1.method = HttpMethod.GET;
+            request1.path = "/";
+
+            Session session2 = SessionFactory.forTesting();
+            HttpRunData.initForTesting(session2);
+            HttpRequest request2 = HttpRequestPool.get(session2).acquire();
+            request2.method = HttpMethod.GET;
+            request2.path = "/";
+
+            HttpResponseHandlers handlers1 = HttpResponseHandlersImpl.Builder.forTesting()
+                  .onCompletion(s -> pool.executor().execute(() -> {
+                     // By now request1's release() has run while the connection is still
+                     // checked out for request2.
+                     ctx.verify(() -> {
+                        assertThat(pool.availableCount())
+                              .as("a connection with a pending acquisition must not be added to the available deque")
+                              .isZero();
+                     });
+                     // The deferred send: this is what the session's proceed() task would do.
+                     request2.send(reserved.get(), null, true, null);
+                  }))
+                  .build();
+            request1.start(pool, handlers1, new SequenceInstance(), new Statistics(System.currentTimeMillis()));
+
+            HttpResponseHandlers handlers2 = HttpResponseHandlersImpl.Builder.forTesting()
+                  .onCompletion(s -> pool.executor().execute(() -> ctx.verify(() -> {
+                     assertThat(pool.availableCount())
+                           .as("after all responses complete the connection must be in the available deque exactly once")
+                           .isEqualTo(1);
+                     assertThat(pool.inFlightCount())
+                           .as("pool-level inFlight must be back to 0")
+                           .isZero();
+                     checkpoint.flag();
+                  })))
+                  .build();
+            request2.start(pool, handlers2, new SequenceInstance(), new Statistics(System.currentTimeMillis()));
+
+            pool.acquire(false, conn1 -> {
+               request1.send(conn1, null, true, null);
+
+               // Reserve the connection for request2 without sending it: this mimics the
+               // window between HttpRequestContext.accept() and the session task that
+               // performs the send.
+               pool.acquire(false, conn2 -> {
+                  reserved.set(conn2);
+                  ctx.verify(() -> {
+                     assertThat(conn2).as("there is only one connection").isSameAs(conn1);
+                     assertThat(pool.availableCount())
+                           .as("the reserved connection must be checked out of the available deque")
+                           .isZero();
+                  });
+                  // Let the server respond to request1: the response is processed in a task
+                  // queued after this one, i.e. inside the reservation window.
+                  pendingRequest.thenAccept(
+                        req -> pool.executor().execute(() -> req.response().setStatusCode(200).end("OK")));
+               });
+            });
+         });
+      });
+   }
+
+   /**
+    * Same scenario as {@link #testResponseCompletionDuringPendingAcquireDoesNotDuplicateAvailable(VertxTestContext)}
+    * but over cleartext HTTP/2 (h2c), where the availability boundary is maxStreams instead of
+    * the HTTP/1.x pipelining limit. The server parks the request to "/park"; everything else
+    * (including the h2c upgrade request) gets an immediate response.
+    */
+   @Test
+   public void testResponseCompletionDuringPendingAcquireDoesNotDuplicateAvailableHttp2(VertxTestContext ctx) {
+      var checkpoint = ctx.checkpoint();
+      var reserved = new AtomicReference<HttpConnection>();
+      var pendingH2Request = new CompletableFuture<HttpServerRequest>();
+
+      HttpServer h2cServer = vertx.createHttpServer().requestHandler(req -> {
+         if ("/park".equals(req.path()) && !pendingH2Request.isDone()) {
+            pendingH2Request.complete(req);
+         } else {
+            req.response().setStatusCode(200).end("OK");
+         }
+      });
+      cleanup.add(h2cServer::close);
+      h2cServer.listen(0, "localhost").onComplete(ctx.succeeding(srv -> {
+         // allowHttp1x(false) makes the client use h2c; maxHttp2Streams(2) lets one stream
+         // complete while another acquisition is pending (inFlight() == maxStreams - 1).
+         Http http = HttpBuilder.forTesting().protocol(Protocol.HTTP)
+               .host("localhost").port(srv.actualPort())
+               .sharedConnections(1)
+               .allowHttp1x(false)
+               .maxHttp2Streams(2)
+               .build(true);
+         try {
+            HttpClientPool client = HttpClientPoolImpl.forTesting(http, 1);
+            client.start(result -> {
+               if (result.failed()) {
+                  ctx.failNow(result.cause());
+                  return;
+               }
+               cleanup.add(client::shutdown);
+
+               SharedConnectionPool pool = (SharedConnectionPool) client.next();
+               pool.executor().execute(() -> {
+                  Session session1 = SessionFactory.forTesting();
+                  HttpRunData.initForTesting(session1);
+                  HttpRequest request1 = HttpRequestPool.get(session1).acquire();
+                  request1.method = HttpMethod.GET;
+                  request1.path = "/park";
+
+                  Session session2 = SessionFactory.forTesting();
+                  HttpRunData.initForTesting(session2);
+                  HttpRequest request2 = HttpRequestPool.get(session2).acquire();
+                  request2.method = HttpMethod.GET;
+                  request2.path = "/";
+
+                  HttpResponseHandlers handlers1 = HttpResponseHandlersImpl.Builder.forTesting()
+                        .onCompletion(s -> pool.executor().execute(() -> {
+                           ctx.verify(() -> {
+                              assertThat(pool.availableCount())
+                                    .as("a connection with a pending acquisition must not be added"
+                                          + " to the available deque")
+                                    .isZero();
+                           });
+                           request2.send(reserved.get(), null, true, null);
+                        }))
+                        .build();
+                  request1.start(pool, handlers1, new SequenceInstance(), new Statistics(System.currentTimeMillis()));
+
+                  HttpResponseHandlers handlers2 = HttpResponseHandlersImpl.Builder.forTesting()
+                        .onCompletion(s -> pool.executor().execute(() -> ctx.verify(() -> {
+                           assertThat(pool.availableCount())
+                                 .as("after all responses complete the connection must be in the"
+                                       + " available deque exactly once")
+                                 .isEqualTo(1);
+                           assertThat(pool.inFlightCount())
+                                 .as("pool-level inFlight must be back to 0")
+                                 .isZero();
+                           checkpoint.flag();
+                        })))
+                        .build();
+                  request2.start(pool, handlers2, new SequenceInstance(), new Statistics(System.currentTimeMillis()));
+
+                  pool.acquire(false, conn1 -> {
+                     request1.send(conn1, null, true, null);
+
+                     pool.acquire(false, conn2 -> {
+                        reserved.set(conn2);
+                        ctx.verify(() -> {
+                           assertThat(conn2).as("there is only one connection").isSameAs(conn1);
+                           assertThat(conn1.version())
+                                 .as("the test must exercise HTTP/2, not a fallback to HTTP/1.x")
+                                 .isEqualTo(HttpVersion.HTTP_2_0);
+                           assertThat(pool.availableCount())
+                                 .as("the reserved connection must be checked out of the available deque")
+                                 .isZero();
+                        });
+                        pendingH2Request.thenAccept(
+                              req -> pool.executor().execute(() -> req.response().setStatusCode(200).end("OK")));
+                     });
+                  });
+               });
+            });
+         } catch (SSLException e) {
+            ctx.failNow(e);
+         }
+      }));
+   }
+
    private Future<HttpClientPool> getClientPool(VertxTestContext ctx) {
       return getClientPool(ctx, 1);
    }
 
    private Future<HttpClientPool> getClientPool(VertxTestContext ctx, int sharedConnections) {
+      return getClientPool(ctx, sharedConnections, 1);
+   }
+
+   private Future<HttpClientPool> getClientPool(VertxTestContext ctx, int sharedConnections, int pipeliningLimit) {
       Http http = HttpBuilder.forTesting().protocol(Protocol.HTTP)
             .host("localhost").port(httpServer.actualPort())
             .sharedConnections(sharedConnections)
+            .pipeliningLimit(pipeliningLimit)
             .build(true);
       try {
          HttpClientPool client = HttpClientPoolImpl.forTesting(http, 1);

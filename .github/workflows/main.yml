@@ -52,6 +52,28 @@ jobs:
       # Run a full build with all tests
       - name: Build with Maven
         run: mvn clean -B package --file pom.xml -Pbenchmark -Dio.hyperfoil.agent.java.executable=$JAVA_HOME/bin/java $NO_DOWNLOAD_MESSAGE -Dagent.log.trace
+      # An AssertionError thrown inside a Netty handler is logged and swallowed, so the tests
+      # can still pass while an invariant was violated. A green build must
+      # therefore not log any java.lang.AssertionError anywhere in the test output.
+      - name: Check test logs for swallowed AssertionErrors
+        run: |
+          # globstar needs bash 4+ (the default on ubuntu-* runners)
+          shopt -s globstar nullglob
+          files=(**/target/{surefire,failsafe}-reports/*-output.txt)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No surefire/failsafe output files found" >&2
+            exit 1
+          fi
+          rc=0
+          grep -Hn 'java\.lang\.AssertionError' "${files[@]}" || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "Found swallowed AssertionError in test logs" >&2
+            exit 1
+          elif [ "$rc" -ne 1 ]; then
+            echo "grep failed with exit code $rc" >&2
+            exit "$rc"
+          fi
+          echo "No AssertionError was logged during the tests"
       - name: Check generated reference docs are up to date
         run: |
           stale=""
