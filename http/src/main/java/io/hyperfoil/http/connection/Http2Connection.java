@@ -218,6 +218,7 @@ class Http2Connection extends Http2EventAdapter implements HttpConnection {
          writePromise = context.newPromise();
          encoder.writeData(context, id, buf, 0, true, writePromise);
       }
+      request.markSent(writePromise);
       writePromise.addListener(request);
       // We need to flush the channel - context.flush() would skip (?) the uppermost handler
       // and the request body would not be sent.

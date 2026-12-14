@@ -190,6 +190,7 @@ class Http1xConnection extends ChannelDuplexHandler implements HttpConnection {
       }
       inflights.add(request);
       ChannelPromise writePromise = ctx.newPromise();
+      request.markSent(writePromise);
       writePromise.addListener(request);
       if (body.isReadable()) {
          ctx.write(buf);

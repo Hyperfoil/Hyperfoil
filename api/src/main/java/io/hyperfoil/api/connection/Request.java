@@ -2,6 +2,7 @@ package io.hyperfoil.api.connection;
 
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -15,6 +16,9 @@ import io.netty.util.concurrent.GenericFutureListener;
 
 public abstract class Request implements Callable<Void>, GenericFutureListener<Future<Void>>, StartTimeSource {
    private static final Logger log = LogManager.getLogger(Request.class);
+   @SuppressWarnings("rawtypes")
+   private static final AtomicReferenceFieldUpdater<Request, Future> SENT_WRITE_PROMISE = AtomicReferenceFieldUpdater
+         .newUpdater(Request.class, Future.class, "sentWritePromise");
 
    public final Session session;
    private final long[] timestamps = new long[2];
@@ -33,6 +37,10 @@ public abstract class Request implements Callable<Void>, GenericFutureListener<F
    // either executor (inline completion on the connection's event loop, session reset on the session's
    // executor). Read from both executors, so volatile keeps the reads well-defined when they differ.
    private volatile Connection connection;
+   // The promise of the write that is sending this request. Set by markSent(), cleared by attach(),
+   // setCompleted() and operationComplete(). Requests are pooled and reused, so operationComplete()
+   // uses this field to ignore a failure of an old write.
+   private volatile Future<Void> sentWritePromise;
    // Both threads write and read this field: the session thread sets RUNNING when starting a
    // request and updates status on session reset; the connection thread sets COMPLETING,
    // COMPLETED, and IDLE during normal response completion. Both threads also read status to
@@ -92,7 +100,18 @@ public abstract class Request implements Callable<Void>, GenericFutureListener<F
    }
 
    public void attach(Connection connection) {
+      this.sentWritePromise = null;
       this.connection = connection;
+   }
+
+   /**
+    * Records the promise of the write that sends this request. Called on the connection's event
+    * loop, right before the request is added as a listener to {@code writePromise}.
+    *
+    * @param writePromise Promise of the write that is sending this request.
+    */
+   public void markSent(Future<Void> writePromise) {
+      this.sentWritePromise = writePromise;
    }
 
    public Status status() {
@@ -121,6 +140,7 @@ public abstract class Request implements Callable<Void>, GenericFutureListener<F
 
    public void setCompleted() {
       cancelTimeout();
+      sentWritePromise = null;
       connection = null;
       sequence = null;
       // handleEnd may indirectly call handleThrowable which calls setCompleted first
@@ -180,17 +200,22 @@ public abstract class Request implements Callable<Void>, GenericFutureListener<F
       // This is called when the request is written on the wire
       // It doesn't make sense to throw any exceptions from this method
       // since DefaultPromise.notifyListener0 would swallow them with a warning.
-      if (!future.isSuccess()) {
-         // Read once: this runs on the connection's thread, and the session reset can set
-         // this.connection to null from the session's thread at any moment. The check and
-         // connection.close() must use the same value.
-         // TODO (request generation): late write-failure listener can close the wrong connection
-         // after request recycling - https://github.com/Hyperfoil/Hyperfoil/issues/1024
-         Connection connection = this.connection;
-         log.error("Failed to write request {} to {}", this, connection);
-         if (connection != null) {
-            connection.close();
-         }
+      if (future.isSuccess()) {
+         return;
+      }
+      // Read connection before the compareAndSet: attach() and setCompleted() clear
+      // sentWritePromise before they change connection. So if the compareAndSet succeeds,
+      // connection belongs to this write.
+      Connection connection = this.connection;
+      if (!SENT_WRITE_PROMISE.compareAndSet(this, future, null)) {
+         // The failure is for an old write. The request can already be reused on another
+         // connection, so closing the connection here would kill an unrelated request.
+         log.debug("Ignoring late write failure for {}", this);
+         return;
+      }
+      log.error("Failed to write request {} to {}", this, connection);
+      if (connection != null) {
+         connection.close();
       }
    }
 
