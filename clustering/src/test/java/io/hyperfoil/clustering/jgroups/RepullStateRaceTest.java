@@ -31,7 +31,8 @@ import io.vertx.core.spi.cluster.RegistrationInfo;
  * <b>How this test works:</b>
  * We do not create a real network failure. Instead, we manually delete Node A's data on Node B.
  * This forces Node B to download the data again using {@code repullState()}.
- * We then pause Node B right before it saves the downloaded data to guarantee the small update arrives first.
+ * We then pause Node B right before it saves the downloaded data, and wait until the small update is
+ * observed in the peer's pendingOps queue before resuming.
  */
 public class RepullStateRaceTest extends ClusterManagerTestBase {
    private static final String FEED = "repull-race-feed";
@@ -40,6 +41,8 @@ public class RepullStateRaceTest extends ClusterManagerTestBase {
    public void peerMustNotLoseDataWhenRepullRacesWithMutate() throws Exception {
       CountDownLatch pullPaused = new CountDownLatch(1);
       CountDownLatch resumePull = new CountDownLatch(1);
+      // Counted when the racing update of Step 4 is observed in the peer's pendingOps queue.
+      CountDownLatch deltaQueued = new CountDownLatch(1);
 
       // We only want to pause our manual pull later in the test,
       // not the automatic pull that happens when the node first joins.
@@ -60,6 +63,12 @@ public class RepullStateRaceTest extends ClusterManagerTestBase {
          } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new AssertionError(e);
+         }
+      }, () -> {
+         // pullPaused only counts down once the manual pull is paused, so updates queued by the
+         // join pull the peer did at startup cannot count this latch down early.
+         if (pullPaused.getCount() == 0) {
+            deltaQueued.countDown();
          }
       });
 
@@ -90,15 +99,20 @@ public class RepullStateRaceTest extends ClusterManagerTestBase {
 
       // Step 4: While the peer is paused, the owner adds new data and sends Version 2.
       RegistrationInfo newerData = new RegistrationInfo(owner.getNodeId(), 6, false);
-      addRegistration(owner, FEED, newerData);
+      try {
+         assertEquals(1, deltaQueued.getCount(), "an update queued behind the parked repull before Step 4 sent one");
+         addRegistration(owner, FEED, newerData);
 
-      // Wait a moment so Version 2 reaches the peer.
-      // Because of pendingOps, the peer puts Version 2 in a waiting queue.
-      // Without pendingOps, the peer would save Version 2 immediately and cause a bug.
-      Thread.sleep(300);
-
-      // Step 5: Resume the peer. It will save Version 1 first, and then process Version 2 from the queue.
-      resumePull.countDown();
+         // Wait until Version 2 is actually sitting in the peer's queue: if pendingOps ever stops
+         // queueing behind a pull, the update is applied straight away and this fails.
+         if (!deltaQueued.await(AWAIT_MS, TimeUnit.MILLISECONDS)) {
+            throw new AssertionError("the racing update was never queued behind the repull");
+         }
+      } finally {
+         // Step 5: Resume the peer, also on the failure path above, so a parked pull never outlives
+         // the test. It will save Version 1 first, and then process Version 2 from the queue.
+         resumePull.countDown();
+      }
 
       // Step 6: Verify the results. If pendingOps was missing, the peer would have rejected
       // Version 1 and lost entries 1 to 5.

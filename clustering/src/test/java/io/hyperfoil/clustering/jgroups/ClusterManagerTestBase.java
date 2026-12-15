@@ -60,12 +60,12 @@ abstract class ClusterManagerTestBase {
     * SHARED_LOOPBACK's static registry.
     */
    protected JGroupsClusterManager join(String clusterName) {
-      return join(clusterName, null, null);
+      return join(clusterName, null, null, null);
    }
 
    /** Like {@link #join(String)}, but also lets a test pause {@link JGroupsClusterManager#announceSlice}. */
    protected JGroupsClusterManager join(String clusterName, Runnable afterSliceEncoded) {
-      return join(clusterName, afterSliceEncoded, null);
+      return join(clusterName, afterSliceEncoded, null, null);
    }
 
    /**
@@ -74,7 +74,17 @@ abstract class ClusterManagerTestBase {
     */
    protected JGroupsClusterManager join(String clusterName, Runnable afterSliceEncoded,
          Runnable beforePullResponsesApplied) {
-      JGroupsClusterManager manager = newManager(clusterName, afterSliceEncoded, beforePullResponsesApplied);
+      return join(clusterName, afterSliceEncoded, beforePullResponsesApplied, null);
+   }
+
+   /**
+    * Like {@link #join(String, Runnable, Runnable)}, but also lets a test observe updates queuing behind
+    * an in-flight pull through {@link JGroupsClusterManager#afterUpdateQueued}.
+    */
+   protected JGroupsClusterManager join(String clusterName, Runnable afterSliceEncoded,
+         Runnable beforePullResponsesApplied, Runnable afterUpdateQueued) {
+      JGroupsClusterManager manager = newManager(clusterName, afterSliceEncoded, beforePullResponsesApplied,
+            afterUpdateQueued);
       Promise<Void> promise = Promise.promise();
       manager.join(promise);
       await(promise.future());
@@ -86,12 +96,15 @@ abstract class ClusterManagerTestBase {
     * Use this for tests where you need to start the join process manually.
     */
    protected JGroupsClusterManager newManager(String clusterName) {
-      return newManager(clusterName, null, null);
+      return newManager(clusterName, null, null, null);
    }
 
-   /** Like {@link #newManager(String)}, but also wires {@code afterSliceEncoded} and {@code beforePullResponsesApplied}. */
+   /**
+    * Like {@link #newManager(String)}, but also wires {@code afterSliceEncoded}, {@code beforePullResponsesApplied}
+    * and {@code afterUpdateQueued}.
+    */
    protected JGroupsClusterManager newManager(String clusterName, Runnable afterSliceEncoded,
-         Runnable beforePullResponsesApplied) {
+         Runnable beforePullResponsesApplied, Runnable afterUpdateQueued) {
       JGroupsClusterManager manager = new JGroupsClusterManager(stack(), clusterName) {
          @Override
          void afterSliceEncoded() {
@@ -104,6 +117,13 @@ abstract class ClusterManagerTestBase {
          void beforePullResponsesApplied() {
             if (beforePullResponsesApplied != null) {
                beforePullResponsesApplied.run();
+            }
+         }
+
+         @Override
+         void afterUpdateQueued() {
+            if (afterUpdateQueued != null) {
+               afterUpdateQueued.run();
             }
          }
       };

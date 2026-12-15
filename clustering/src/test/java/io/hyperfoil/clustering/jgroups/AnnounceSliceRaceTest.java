@@ -2,6 +2,9 @@ package io.hyperfoil.clustering.jgroups;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
+import java.lang.management.ThreadMXBean;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
@@ -31,8 +34,11 @@ import io.vertx.core.spi.cluster.RegistrationInfo;
  * testing the message order.
  * <p>
  * <b>How it works:</b> To force the exact timing of the race condition, the test uses
- * the {@code afterSliceEncoded} method. This pauses the thread right after the state
- * is read, but before it is sent, allowing the concurrent {@code mutate()} to happen.
+ * the {@code afterSliceEncoded} method. This pauses the thread right after the state is
+ * read, but before it is sent, with the {@code writeLock} held; a concurrent
+ * {@code mutate()} can then only park on that lock. The test waits for that parking
+ * before resuming the announcer, so the announcement (Version V) always goes on the
+ * wire before the mutator's delta (Version V+1) - the order the lock exists to enforce.
  */
 public class AnnounceSliceRaceTest extends ClusterManagerTestBase {
    private static final String FEED = "announce-race-feed";
@@ -99,17 +105,37 @@ public class AnnounceSliceRaceTest extends ClusterManagerTestBase {
          throw new AssertionError("announceSlice never paused");
       }
 
-      // Step 4: While announce is paused, create and send the newer state (Version V+1)
-      // This is the core of the race condition: we send V+1 before V.
+      // Step 4: While announce is paused, create the newer state (Version V+1). The mutator cannot
+      // get past mutate() while the paused announcer holds the writeLock: parking on that lock is
+      // the exact interleaving this test waits for below.
       RegistrationInfo newerData = new RegistrationInfo(owner.getNodeId(), 6, false);
       Thread mutatorThread = new Thread(() -> addRegistration(owner, FEED, newerData), "mutator-thread");
       mutatorThread.start();
 
-      // Give the mutator thread time to finish and send Version V+1 to the peer
-      Thread.sleep(300);
-
-      // Step 5: Resume the announcer thread so it finally sends the older state (Version V)
-      resumeAnnounce.countDown();
+      // Wait until the mutator is parked on the writeLock the paused announcer holds; if
+      // announceSlice ever stops holding that lock across its read and send, the mutator finishes
+      // here instead and this fails.
+      ThreadMXBean threads = ManagementFactory.getThreadMXBean();
+      try {
+         awaitTrue("mutator to park on the writeLock the paused announcer holds", () -> {
+            if (mutatorThread.getState() == Thread.State.TERMINATED) {
+               throw new AssertionError("the mutator finished while the announcer was still paused: "
+                     + "announceSlice does not serialize against mutate");
+            }
+            ThreadInfo mutator = threads.getThreadInfo(mutatorThread.getId());
+            if (mutator == null) {
+               return false;
+            }
+            // BLOCKED: contending the intrinsic monitor writeLock is today. WAITING: a j.u.c lock
+            // parks contenders instead. The owner check keeps both forms precise.
+            Thread.State state = mutator.getThreadState();
+            return (state == Thread.State.BLOCKED || state == Thread.State.WAITING)
+                  && mutator.getLockOwnerId() == announcerThread.getId();
+         });
+      } finally {
+         // Step 5: Resume the announcer, also on the failure path above; it is parked holding the writeLock.
+         resumeAnnounce.countDown();
+      }
 
       announcerThread.join(AWAIT_MS);
       mutatorThread.join(AWAIT_MS);
