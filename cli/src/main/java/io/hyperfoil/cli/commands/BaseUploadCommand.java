@@ -13,6 +13,7 @@ import java.util.concurrent.TimeoutException;
 import org.aesh.command.CommandException;
 import org.aesh.command.option.Option;
 import org.aesh.command.option.OptionList;
+import org.yaml.snakeyaml.error.MarkedYAMLException;
 
 import io.hyperfoil.api.config.Benchmark;
 import io.hyperfoil.api.config.BenchmarkData;
@@ -57,6 +58,9 @@ public abstract class BaseUploadCommand extends ServerCommand {
             }
             invocation.println("Loaded benchmark " + benchmark.name() + ", uploading...");
          }
+      } catch (MarkedYAMLException e) {
+         logError(invocation, e);
+         throw new CommandException("Failed to parse benchmark YAML.", e);
       } catch (ParserException | BenchmarkDefinitionException e) {
          logError(invocation, e);
          throw new CommandException("Failed to parse the benchmark.", e);
