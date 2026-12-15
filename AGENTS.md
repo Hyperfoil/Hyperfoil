@@ -4,6 +4,10 @@ Hyperfoil is a load generator. Its own overhead distorts what it measures, so pe
 allocation discipline matter more here than in most projects. Keep this file short: every rule
 should be one that a reviewer had to point out at least once.
 
+## Skills
+
+Skills are at `.agents` folder.
+
 ## Build
 
 - The project targets JDK 21 (`maven.compiler.release=21`) and also builds on newer JDKs.
@@ -74,8 +78,19 @@ handlers, parsers, `Statistics`, connections, request timeouts.
 - Exit with a non-zero status on failure.
 - Never silently rename or overwrite a path the user supplied.
 
+## Git
+
+- Do not commit, pull or push. Only do so when the user asks for it.
+
 ## Pull requests
 
 - One concern per PR. An unrelated fix found on the way goes in its own PR.
 - The description states the problem, how it was reproduced, and the evidence (test output,
   before/after numbers). Label anything inferred rather than measured.
+
+## Writing and comments
+
+- Keep code comments simple: short sentences, plain words, no idioms.
+- A comment describes the code as it is now, never how it was before. When you change code,
+  update its comment.
+- The same goes for any text you write: commit messages, docs, PR descriptions.
