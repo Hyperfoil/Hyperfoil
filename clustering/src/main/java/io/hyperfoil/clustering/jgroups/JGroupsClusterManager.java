@@ -711,10 +711,20 @@ public class JGroupsClusterManager implements ClusterManager, RequestHandler, Re
       synchronized (pullLock) {
          if (pendingOps != null) {
             pendingOps.add(op);
+            afterUpdateQueued();
             return;
          }
       }
       notifyRegistrations(op.get());
+   }
+
+   /**
+    * Called after an incremental update is added to {@link #pendingOps} while a pull is in flight.
+    * Runs on a JGroups up-handler thread with {@link #pullLock} held, so it must not block.
+    * A no-op in production.
+    */
+   void afterUpdateQueued() {
+
    }
 
    /**

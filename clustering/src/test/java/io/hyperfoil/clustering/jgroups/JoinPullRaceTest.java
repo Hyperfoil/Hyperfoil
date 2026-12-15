@@ -1,5 +1,7 @@
 package io.hyperfoil.clustering.jgroups;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
 import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
@@ -30,7 +32,8 @@ import io.vertx.core.spi.cluster.RegistrationInfo;
  * <b>How this test works:</b>
  * Normally, when a new node joins, older nodes automatically send their full data. We disable that
  * automatic send here to force the new node to use the manual state pull mechanism. Then, we manually pause
- * the new node right before it finishes the download to guarantee the small update arrives first.
+ * the new node right before it finishes the download, and wait until the small update is observed in the
+ * joiner's pendingOps queue before resuming.
  */
 public class JoinPullRaceTest extends ClusterManagerTestBase {
    private static final String FEED = "join-pull-race-feed";
@@ -39,6 +42,8 @@ public class JoinPullRaceTest extends ClusterManagerTestBase {
    public void joinerMustNotLoseDataWhenPullRacesWithMutate() throws Exception {
       CountDownLatch pullPaused = new CountDownLatch(1);
       CountDownLatch resumePull = new CountDownLatch(1);
+      // Counted when the racing update of Step 3 is observed in the joiner's pendingOps queue.
+      CountDownLatch deltaQueued = new CountDownLatch(1);
       String cluster = "join-pull-race";
 
       // Step 1: Node A (owner) already has data before Node B joins.
@@ -66,6 +71,12 @@ public class JoinPullRaceTest extends ClusterManagerTestBase {
             Thread.currentThread().interrupt();
             throw new AssertionError(e);
          }
+      }, () -> {
+         // Only updates that arrive while the pull is paused can be the one Step 3 sends; ignoring
+         // anything earlier keeps the latch from being counted down by an unrelated queue event.
+         if (pullPaused.getCount() == 0) {
+            deltaQueued.countDown();
+         }
       });
       Promise<Void> joinPromise = Promise.promise();
       joiner.join(joinPromise);
@@ -76,16 +87,19 @@ public class JoinPullRaceTest extends ClusterManagerTestBase {
 
       // Step 3: While Node B is paused, Node A adds a new entry and sends a small update.
       RegistrationInfo newerData = new RegistrationInfo(owner.getNodeId(), 6, false);
-      addRegistration(owner, FEED, newerData);
+      try {
+         assertEquals(1, deltaQueued.getCount(), "an update queued behind the parked pull before Step 3 sent one");
+         addRegistration(owner, FEED, newerData);
 
-      // Wait a moment so the small update reaches Node B.
-      // Because of pendingOps, Node B will hold this update in a queue.
-      // Without pendingOps, Node B would save it immediately and cause a bug.
-      Thread.sleep(300);
-
-      // Step 4: Resume Node B. It will now save the downloaded data first,
-      // and then process the small updates from the queue.
-      resumePull.countDown();
+         // Wait until the update is actually sitting in Node B's queue: if pendingOps ever stops
+         // queueing behind a pull, the update is applied straight away and this fails.
+         if (!deltaQueued.await(AWAIT_MS, TimeUnit.MILLISECONDS)) {
+            throw new AssertionError("the racing update was never queued behind the join pull");
+         }
+      } finally {
+         // Step 4: Resume Node B, also on the failure path above, so a parked pull never outlives the test.
+         resumePull.countDown();
+      }
       await(joinPromise.future());
 
       // Step 5: Verify the results. If pendingOps was broken, Node B would have rejected
