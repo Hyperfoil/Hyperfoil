@@ -78,3 +78,7 @@ docs/site/node_modules/
 .bob
 .claude
 .vscode
+
+# per-worktree Maven local repository (see .agents/skills/new-working-tree)
+/.mvn/maven.config
+/.m2-local/

@@ -1,75 +1,89 @@
 ---
 name: New Working Tree
-description: Create a new git working tree (worktree) on a new branch and set
-  a branch-scoped Maven version inside it, so builds from different working
-  trees never overwrite each other's artifacts in ~/.m2. The new branch and
-  the base version come from a source ref (default upstream/master).
-  Parameters are the branch name (required) and the source ref (optional).
-  Use when the user mentions a new working tree, worktree builds clobbering
-  ~/.m2, or isolating snapshot versions between checkouts.
+description: Create a new git working tree (worktree) on a new branch. The
+  working tree gets its own Maven local repository, so builds in different
+  working trees do not overwrite each other's artifacts in ~/.m2. No pom.xml
+  change. Parameters are the branch name (required) and the source ref
+  (optional, default upstream/master). Use when the user asks for a new
+  working tree, or when builds in different working trees overwrite each
+  other's artifacts in ~/.m2.
 ---
 
-Create a new working tree for a branch and rename its Maven project version
-so it cannot collide with other checkouts of the same project (git working
-trees that share one ~/.m2/repository). The version gets a leading
-"worktree-" prefix so the folders it installs into ~/.m2 are trivial to spot
-and clean.
+Create a new working tree for a branch, with its own Maven local repository.
+Maven reads `.mvn/maven.config` from the project root, so a plain `mvn` in
+the working tree uses it:
 
-Parameters from the invocation (e.g. `@new-working-tree my_feature`):
-1. BRANCH (required) — the branch name, e.g. `my_feature`. If missing, ask
+    -Dmaven.repo.local=${session.rootDirectory}/.m2-local
+    -Dmaven.repo.local.tail=${user.home}/.m2/repository
+
+- `install` writes only to `.m2-local` in the working tree.
+- Maven reads dependencies from `~/.m2/repository` if they are there, so it
+  does not download them again. Only metadata files and missing artifacts
+  go to `.m2-local`.
+- No project file (`pom.xml`) changes, so there is nothing to remove before
+  a PR.
+
+Parameters (e.g. `@new-working-tree my_feature`):
+1. BRANCH (required): the branch name, e.g. `my_feature`. If missing, ask
    for it.
-2. REF (optional, default `upstream/master`) — the ref the new branch and the
-   base version come from, in `<remote>/<branch>` form, e.g. `upstream/0.30.x`.
+2. REF (optional, default `upstream/master`): the ref to start the new
+   branch from, in `<remote>/<branch>` form, e.g. `upstream/0.30.x`.
 
-## Workflow
+## Steps
 
-Run from any checkout of the repository. The version rename always happens
-inside the new working tree, never in the invoking checkout.
+Run from any checkout of the repository.
 
-1. Refresh the source ref and read the base version from it:
+1. Fetch the source ref:
 
        REMOTE=${REF%%/*}
        git fetch "$REMOTE" --quiet
-       git show "$REF:pom.xml" | grep -m1 -oP '(?<=<version>)[^<]+' | sed 's/-SNAPSHOT$//'
 
-   This prints the base version, e.g. `0.31`. If the fetch fails, fall back
-   to the local ref.
-2. Resolve the working tree: a sibling of the main checkout, in a folder
-   named "worktree-<branch>" so working trees are easy to spot in the
-   parent folder (e.g. ../worktree-my_feature):
+   If the fetch fails, stop and report the error.
+2. Find the working tree path. It is next to the main checkout, in a folder
+   named "worktree-<branch>" (e.g. ../worktree-my_feature):
 
        MAIN=$(git worktree list --porcelain | sed -n 's/^worktree //p' | head -1)
        WT=$(dirname "$MAIN")/worktree-$BRANCH
 
-   If "$WT" already exists, reuse it and continue with step 4 (idempotent
-   re-runs, e.g. after a rebase).
+   If "$WT" already exists, use it and go to step 4. Running the skill again
+   is safe.
 3. Create the working tree with a new branch from the source ref:
 
        git worktree add "$WT" -b "$BRANCH" "$REF"
 
-   If the branch already exists, use `git worktree add "$WT" "$BRANCH"` to
-   check it out instead. If git refuses because of stale or prunable
-   worktree entries, run `git worktree prune` and retry.
-4. New version: `worktree-<base>-<branch>-SNAPSHOT`,
-   e.g. `worktree-0.31-my_feature-SNAPSHOT`.
-5. Inside "$WT" run:
+   If it fails (e.g. the branch already exists, or old worktree entries),
+   stop and report the git error. Let the user decide what to do.
+4. Write `$WT/.mvn/maven.config`. Maven expands `${user.home}` and
+   `${session.rootDirectory}` in this file, but not `~` or `$HOME`. Keep the
+   single quotes, so the shell does not expand them:
 
-       mvn -B -ntp versions:set -DnewVersion=<new-version> -DgenerateBackupPoms=false
+       mkdir -p "$WT/.mvn"
+       printf '%s\n' \
+         '-Dmaven.repo.local=${session.rootDirectory}/.m2-local' \
+         '-Dmaven.repo.local.tail=${user.home}/.m2/repository' \
+         > "$WT/.mvn/maven.config"
 
-6. Verify inside "$WT" with `git diff --stat` that only `pom.xml` files
-   changed (one version line each, about 15 in Hyperfoil). Anything else:
-   stop and report.
-7. Commit inside "$WT" on its own single-line commit:
+5. Check Maven inside "$WT":
 
-       Working tree version <new-version>
+       mvn -B -ntp -q help:evaluate -Dexpression=settings.localRepository -DforceStdout
 
-Report the working tree path at the end so the user can cd into it.
+   It must print `$WT/.m2-local`. If not, stop and report.
+6. Check for Hyperfoil artifacts in the shared repository:
+
+       ls ~/.m2/repository/io/hyperfoil 2>/dev/null
+
+   If it lists anything, warn the user: if a working tree has not installed
+   a module yet, Maven uses the old copy from `~/.m2`. Suggest
+   `rm -rf ~/.m2/repository/io/hyperfoil`, but do not run it without asking.
+
+Do not commit anything. At the end, print the working tree path so the user
+can `cd` into it.
 
 ## Notes
 
-- The version commit must never go upstream: drop it before opening a PR.
-- To restore the shared version before a PR, run the step 5 command inside
-  the working tree with the plain base version instead (e.g. `0.31-SNAPSHOT`).
-- Worktree artifacts in ~/.m2 are easy to clean in one go:
-
-       rm -rf ~/.m2/repository/io/hyperfoil/*/worktree-*
+- Never `install` Hyperfoil into the shared `~/.m2/repository`. Every
+  checkout, also the main one, needs its own `.mvn/maven.config`.
+- IntelliJ: check that Settings → Build Tools → Maven → Local repository
+  shows the working tree path. If not, set it there.
+- `git worktree remove "$WT"` also deletes `.m2-local`. There is nothing
+  else to clean.
