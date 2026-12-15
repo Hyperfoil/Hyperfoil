@@ -308,6 +308,10 @@ public class SimulationRunner {
 
    // This method should be invoked only from vert.x event-loop thread
    public void visitStatistics(Consumer<SessionStatistics> consumer) {
+      // Prune only the phases that were queued before this visit. A phase is queued after its statistics
+      // have ended, so this visit reads all of their data. A phase queued during the visit may have been read
+      // before it ended (the last bucket is held back then), so it must wait for the next visit.
+      int pruneCount = toPrune.size();
       for (SharedResources sharedResources : this.sharedResources.values()) {
          if (sharedResources.currentPhase == null) {
             // Phase(s) with these resources have not been started yet
@@ -317,9 +321,11 @@ public class SimulationRunner {
             consumer.accept(statistics);
          }
       }
-      Phase phase;
-      while ((phase = toPrune.poll()) != null) {
-         Phase phase2 = phase;
+      for (int p = 0; p < pruneCount; ++p) {
+         Phase phase = toPrune.poll();
+         if (phase == null) {
+            break;
+         }
          for (SharedResources sharedResources : this.sharedResources.values()) {
             if (sharedResources.statistics == null) {
                continue;
@@ -327,7 +333,7 @@ public class SimulationRunner {
             SessionStatistics[] sessionStatistics = sharedResources.statistics;
             for (int i = 0; i < sessionStatistics.length; i++) {
                SessionStatistics statistics = sessionStatistics[i];
-               executors[i].execute(() -> statistics.prune(phase2));
+               executors[i].execute(() -> statistics.prune(phase));
             }
          }
       }
