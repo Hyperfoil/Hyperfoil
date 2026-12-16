@@ -8,6 +8,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.DoubleStream;
 
 import org.HdrHistogram.Histogram;
+import org.HdrHistogram.HistogramIterationValue;
+import org.HdrHistogram.RecordedValuesIterator;
 
 /**
  * Non-thread safe mutable set of values.
@@ -99,10 +101,40 @@ public class StatisticsSnapshot implements Serializable {
       }
    }
 
+   /**
+    * Creates a summary of this snapshot. Several threads can call this at the same time on the same
+    * snapshot, as long as no thread modifies it.
+    */
    public StatisticsSummary summary(double[] percentiles) {
       TreeMap<Double, Long> percentilesMap = getPercentiles(percentiles);
+      // Histogram.getMean() and getStdDeviation() use one iterator that is stored in the histogram.
+      // When two threads call them at the same time, they break each other's iteration.
+      // This code gives the same results, but uses its own iterator.
+      long totalCount = histogram.getTotalCount();
+      double mean = 0;
+      double stdDev = 0;
+      if (totalCount > 0) {
+         RecordedValuesIterator iterator = new RecordedValuesIterator(histogram);
+         // a double, as in Histogram.getMean(): a long can overflow with many large values
+         double totalValue = 0;
+         while (iterator.hasNext()) {
+            HistogramIterationValue value = iterator.next();
+            totalValue += histogram.medianEquivalentValue(value.getValueIteratedTo())
+                  * (double) value.getCountAddedInThisIterationStep();
+         }
+         mean = totalValue / totalCount;
+
+         iterator.reset();
+         double deviationTotal = 0;
+         while (iterator.hasNext()) {
+            HistogramIterationValue value = iterator.next();
+            double deviation = histogram.medianEquivalentValue(value.getValueIteratedTo()) - mean;
+            deviationTotal += deviation * deviation * value.getCountAddedInThisIterationStep();
+         }
+         stdDev = Math.sqrt(deviationTotal / totalCount);
+      }
       return new StatisticsSummary(histogram.getStartTimeStamp(), histogram.getEndTimeStamp(),
-            histogram.getMinValue(), (long) histogram.getMean(), (long) histogram.getStdDeviation(), histogram.getMaxValue(),
+            histogram.getMinValue(), (long) mean, (long) stdDev, histogram.getMaxValue(),
             percentilesMap, requestCount, responseCount,
             invalid, connectionErrors, requestTimeouts, internalErrors, blockedTime, new TreeMap<>(extensions));
    }
