@@ -81,6 +81,8 @@ handlers, parsers, `Statistics`, connections, request timeouts.
 ## Git
 
 - Do not commit, pull or push. Only do so when the user asks for it.
+- Never use `git stash`: all worktrees share one stash, so a `drop` or `clear`
+  can destroy another worktree's work. Keep temporary state in file copies under /tmp.
 
 ## Pull requests
 
