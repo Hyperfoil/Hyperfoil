@@ -4,6 +4,7 @@ import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -46,6 +47,7 @@ public class AgentVerticle extends AbstractVerticle {
    private CountDown statisticsCountDown;
    private SessionStatsSender sessionStatsSender;
    private ConnectionStatsSender connectionStatsSender;
+   private final AtomicBoolean abortInitiated = new AtomicBoolean();
 
    @Override
    public void start() {
@@ -69,7 +71,7 @@ public class AgentVerticle extends AbstractVerticle {
             throw new IllegalStateException("No run ID defined for this agent.");
          }
       }
-      messenger = new EventBusMessenger(vertx);
+      messenger = createMessenger();
       nodeId = messenger.nodeId();
       // Vert.x 4.5.26+ deployment IDs are local to a JVM in this setup; agent control addresses must be cluster-wide unique.
       deploymentId = agentControlAddress(vertxDeploymentId);
@@ -126,16 +128,39 @@ public class AgentVerticle extends AbstractVerticle {
     * @param what the message that failed, e.g. "connection statistics"
     */
    private void abortRun(String what, Throwable cause) {
+      // This can run on the verticle context or on the runner's watchdog threads. Only the first
+      // failure matters; the guard must be atomic.
+      if (!abortInitiated.compareAndSet(false, true)) {
+         return;
+      }
       BenchmarkExecutionException error = new BenchmarkExecutionException(
             "Failure handling " + what + "; the run cannot produce valid results.", cause);
       log.error("{} Aborting the run", deploymentId, error);
       messenger.send(Feeds.RESPONSE, new ErrorMessage(deploymentId, runId, error, true), e -> {
-         // The abort notification cannot be encoded either, so nothing we put on the bus reaches the
-         // controller. Leaving the cluster is the signal that is left: ControllerVerticle.nodeLeft marks the
-         // agent failed and stops the run.
-         log.error("{} Cannot report the failure over the event bus; leaving the cluster instead", deploymentId, e);
-         Hyperfoil.shutdownVertx(vertx);
+         if (vertx.isClustered()) {
+            // The abort notification cannot be encoded either, so nothing we put on the bus reaches the
+            // controller. Leaving the cluster is the signal that is left: ControllerVerticle.nodeLeft
+            // marks the agent failed and stops the run.
+            log.error("{} Cannot report the failure over the event bus; leaving the cluster instead", deploymentId, e);
+            Hyperfoil.shutdownVertx(vertx);
+         } else {
+            // No cluster to leave here: in local (in-VM) mode this Vert.x instance is shared with the
+            // controller, and closing it would end the controller too. Undeploy - the same local
+            // teardown the STOP command uses - so at least the agent stops producing results that
+            // cannot be trusted. The controller is not told; it keeps the run open until that run is
+            // stopped manually.
+            log.error("{} Cannot report the failure over the event bus; undeploying the agent instead", deploymentId, e);
+            vertx.undeploy(deploymentID())
+                  .onFailure(err -> log.error("{} Cannot undeploy the agent", deploymentId, err));
+         }
       });
+   }
+
+   /**
+    * The messenger this verticle talks to the controller over.
+    */
+   Messenger createMessenger() {
+      return new EventBusMessenger(vertx);
    }
 
    private String agentControlAddress(String vertxDeploymentId) {

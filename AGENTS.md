@@ -95,4 +95,6 @@ handlers, parsers, `Statistics`, connections, request timeouts.
 - Keep code comments simple: short sentences, plain words, no idioms.
 - A comment describes the code as it is now, never how it was before. When you change code,
   update its comment.
+- No numbered step comments ("1. Deploy...", "2. Wait...") walking through a method: the code
+  shows the order; a comment explains the code where it stands.
 - The same goes for any text you write: commit messages, docs, PR descriptions.
