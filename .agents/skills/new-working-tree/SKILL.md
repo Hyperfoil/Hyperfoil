@@ -81,6 +81,10 @@ can `cd` into it.
 
 ## Notes
 
+- All worktrees of the repository share one stash: `refs/stash` lives in the
+  common git dir, so `git stash list` in any worktree shows every worktree's
+  stashes. Prefer commits on the worktree's branch over stashes, and never
+  drop a stash you did not create.
 - Never `install` Hyperfoil into the shared `~/.m2/repository`. Every
   checkout, also the main one, needs its own `.mvn/maven.config`.
 - IntelliJ: check that Settings → Build Tools → Maven → Local repository
