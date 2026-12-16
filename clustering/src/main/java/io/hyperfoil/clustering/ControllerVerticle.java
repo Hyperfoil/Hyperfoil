@@ -957,7 +957,7 @@ public class ControllerVerticle extends AbstractVerticle {
                         if (e.agent != null) {
                            json.put("agent", e.agent.name);
                         }
-                        return json.put("msg", e.error.getMessage());
+                        return json.put("msg", Util.explainCauses(e.error));
                      })
                      .collect(Collectors.toList())));
 

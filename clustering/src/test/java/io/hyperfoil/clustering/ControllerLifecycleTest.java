@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -37,6 +38,7 @@ import io.vertx.core.Handler;
 import io.vertx.core.Vertx;
 import io.vertx.core.eventbus.ReplyException;
 import io.vertx.core.eventbus.ReplyFailure;
+import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 
 /**
@@ -212,6 +214,35 @@ public class ControllerLifecycleTest {
             "the agent's rejection must be wrapped, not leaked as the transport exception");
       assertEquals("cannot stop right now", failure.error().error.getCause().getMessage());
       assertEquals(AgentInfo.Status.FAILED, failure.status(), "the agent must be marked failed");
+   }
+
+   /**
+    * info.json keeps only the error message, and a run reloaded from it rebuilds the error from that
+    * message alone: the persisted message must carry the whole reason, not just the top-level message.
+    */
+   @Test
+   public void shouldKeepTheFailureReasonWhenPersistingErrors(@TempDir Path dir) throws Exception {
+      // The shared counting controller does not write anything; this test needs the real persistence.
+      Context context = vertx.getOrCreateContext();
+      ControllerVerticle controller = new ControllerVerticle();
+      controller.init(vertx, context);
+      Run run = runWithAgents(dir, AgentInfo.Status.REGISTERED);
+      run.agents.get(0).deploymentId = "stop-rejecting-agent";
+      vertx.eventBus().consumer("stop-rejecting-agent", msg -> msg.fail(1, "cannot stop right now"));
+
+      runOnContextAndWait(context, () -> {
+         controller.runs.put(run.id, run);
+         controller.stopSimulation(run);
+      });
+
+      // persistRun writes info.json on a worker thread; this completes only after the write.
+      run.persistenceComplete.future().toCompletionStage().toCompletableFuture()
+            .get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+
+      JsonArray errors = new JsonObject(Files.readString(dir.resolve("info.json"))).getJsonArray("errors");
+      assertEquals(1, errors.size());
+      assertEquals("agent-0", errors.getJsonObject(0).getString("agent"));
+      assertEquals("Agent failed to stop: cannot stop right now", errors.getJsonObject(0).getString("msg"));
    }
 
    /**
