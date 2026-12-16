@@ -61,6 +61,43 @@ public class RunTest extends BaseBenchmarkTest {
    }
 
    @Test
+   public void testRunFailsOnValidationErrorsOnlyWhenRequested(@TempDir Path tempDir)
+         throws IOException {
+      Path benchmarkFile = tempDir.resolve("invalid-response.hf.yaml");
+      // the test server always responds with 200, so every response is invalid for this benchmark
+      Files.writeString(benchmarkFile, """
+            name: invalid-response
+            http:
+              protocol: http
+              host: localhost
+              port: !param SERVER_PORT
+            phases:
+            - test:
+                atOnce:
+                  users: 1
+                  duration: 0s
+                  scenario:
+                    initialSequences:
+                    - request:
+                      - httpRequest:
+                          GET: /foo
+                          handler:
+                            status:
+                              range: 5xx
+            """);
+      String benchmark = benchmarkFile.toString();
+      String port = "-PSERVER_PORT=" + httpServer.actualPort();
+      Path resultFile = tempDir.resolve("failed-result.json");
+
+      assertEquals(CommandResult.SUCCESS.getResultValue(),
+            new LoadAndRun().exec(new String[] { port, benchmark }));
+      assertEquals(CommandResult.FAILURE.getResultValue(),
+            new LoadAndRun()
+                  .exec(new String[] { "--fail-on-errors", "--output", resultFile.toString(), port, benchmark }));
+      OutputValidation.validateJsonContent(resultFile);
+   }
+
+   @Test
    public void testRunHtmlOutput(@TempDir Path tempDir) {
       testRunReportExportOutput(tempDir, ".html");
    }

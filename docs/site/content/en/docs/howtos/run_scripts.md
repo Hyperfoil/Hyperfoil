@@ -33,7 +33,8 @@ packaged as a zip archive). A directory (e.g. `--output /tmp/reports`) or a path
 extension falls back to an HTML report.
 
 * Automation safeguards: the script returns a non-zero exit status when the benchmark fails to run or when the
-`--output` file cannot be written.
+`--output` file cannot be written. `--fail-on-errors` extends this to runtime, validation, SLA, or abnormal-termination
+errors (errors in warmup phases are ignored).
 
 
 ### Usage
@@ -49,6 +50,7 @@ Options:
   -o, --output         Output destination path for the statistics (format detected from file extension: .html, .json, or .csv/.zip; CSV output is always packaged inside a .zip archive)
   -y                   Assume yes for all interactive questions (e.g. overwriting an existing output file)
   --print-stack-trace
+  --fail-on-errors     Fail when the run has runtime, validation, or SLA errors; warmup phases are ignored
   -d, --description    Run description
   -P, --param          Parameters in case the benchmark is a template. Can be set multiple times. Use `-PFOO=` to set the parameter to empty value and `-PFOO` to remove it and use default if available.
   -E, --empty-params   Template parameters that should be set to empty string.
@@ -67,6 +69,15 @@ From the unzipped Hyperfoil distribution, you can simply run the script using th
 For instance:
 ```bash
 ./distribution/bin/run.sh -o /tmp/reports /tmp/first-benchmark.yml
+```
+
+For unattended execution with JSON results:
+
+```bash
+./distribution/bin/run.sh \
+  --fail-on-errors \
+  -o /tmp/hyperfoil-result.json \
+  /tmp/first-benchmark.yml
 ```
 
 A valid output will be something like:

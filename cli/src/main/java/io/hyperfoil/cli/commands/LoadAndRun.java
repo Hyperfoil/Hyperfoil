@@ -11,6 +11,7 @@ import org.aesh.command.option.Option;
 
 import io.hyperfoil.cli.context.HyperfoilCommandInvocation;
 import io.hyperfoil.controller.Client;
+import io.hyperfoil.controller.model.RequestStatisticsResponse;
 import io.hyperfoil.internal.Controller;
 
 public class LoadAndRun extends BaseStandaloneCommand {
@@ -63,6 +64,9 @@ public class LoadAndRun extends BaseStandaloneCommand {
       @Option(name = "print-stack-trace", hasValue = false)
       public boolean printStackTrace;
 
+      @Option(name = "fail-on-errors", description = "Fail when the run has runtime, validation, or SLA errors; warmup phases are ignored", hasValue = false)
+      private boolean failOnErrors;
+
       @Option(shortName = 'y', description = "Assume yes for all interactive questions (e.g. overwriting an existing output file).", hasValue = false)
       private boolean assumeYes;
 
@@ -99,6 +103,13 @@ public class LoadAndRun extends BaseStandaloneCommand {
             invocation.println(
                   "Run files are in " + runDir(invocation) + ". Use --output to save an HTML, JSON, or CSV report.");
          }
+         if (failOnErrors) {
+            Client.RunRef runRef = invocation.context().serverRun();
+            if (hasErrors(runRef.get(), runRef.statsTotal())) {
+               invocation.error("Run " + runRef.id() + " completed with errors");
+               result = CommandResult.FAILURE;
+            }
+         }
          return result;
       }
 
@@ -106,6 +117,13 @@ public class LoadAndRun extends BaseStandaloneCommand {
          Client.RunRef runRef = invocation.context().serverRun();
          Path runDir = Controller.RUN_DIR;
          return (runRef == null ? runDir : runDir.resolve(runRef.id())).toString();
+      }
+
+      static boolean hasErrors(io.hyperfoil.controller.model.Run run, RequestStatisticsResponse stats) {
+         return run.cancelled || !run.completed || !run.errors.isEmpty() || run.phases.stream().anyMatch(phase -> phase.failed)
+               || stats.statistics.stream().filter(s -> !s.isWarmup).anyMatch(stat -> !stat.failedSLAs.isEmpty()
+                     || stat.summary.invalid > 0 || stat.summary.requestTimeouts > 0 || stat.summary.connectionErrors > 0
+                     || stat.summary.internalErrors > 0);
       }
    }
 }
