@@ -32,6 +32,9 @@ for an HTML report, `.json` for JSON statistics, and `.csv`/`.zip` for a CSV exp
 packaged as a zip archive). A directory (e.g. `--output /tmp/reports`) or a path without an
 extension falls back to an HTML report.
 
+* Automation safeguards: the script returns a non-zero exit status when the benchmark fails to run or when the
+`--output` file cannot be written.
+
 
 ### Usage
 
