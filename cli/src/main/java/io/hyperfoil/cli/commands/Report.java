@@ -19,7 +19,7 @@ public class Report extends BaseRunIdCommand {
    protected String source;
 
    @Option(shortName = 'd', description = "Destination path to the HTML report", required = true, askIfNotSet = true)
-   private String destination;
+   public String destination;
 
    @Option(shortName = 'y', description = "Assume yes for all interactive questions.", hasValue = false)
    public boolean assumeYes;

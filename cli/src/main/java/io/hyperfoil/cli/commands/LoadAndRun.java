@@ -6,6 +6,7 @@ import java.util.List;
 import org.aesh.command.Command;
 import org.aesh.command.CommandDefinition;
 import org.aesh.command.CommandException;
+import org.aesh.command.CommandResult;
 import org.aesh.command.option.Option;
 
 import io.hyperfoil.cli.context.HyperfoilCommandInvocation;
@@ -17,7 +18,14 @@ public class LoadAndRun extends BaseStandaloneCommand {
    private static final String CMD = "run";
 
    public static void main(String[] args) {
-      new LoadAndRun().exec(args);
+      System.exit(run(args));
+   }
+
+   /**
+    * Runs the standalone command and returns the process exit status.
+    */
+   public static int run(String[] args) {
+      return new LoadAndRun().exec(args);
    }
 
    @Override
@@ -27,7 +35,8 @@ public class LoadAndRun extends BaseStandaloneCommand {
 
    @Override
    protected List<Class<? extends Command<HyperfoilCommandInvocation>>> getDependencyCommands() {
-      return List.of(Upload.class, Wait.class, Stats.class, Report.class, Export.class);
+      // report/export are invoked directly, not through the command registry
+      return List.of(Upload.class, Wait.class, Stats.class);
    }
 
    @Override
@@ -80,15 +89,17 @@ public class LoadAndRun extends BaseStandaloneCommand {
       }
 
       @Override
-      protected void monitor(HyperfoilCommandInvocation invocation) throws CommandException {
+      protected CommandResult monitor(HyperfoilCommandInvocation invocation) throws CommandException {
          invocation.executeSwitchable("wait");
          invocation.executeSwitchable("stats -t");
+         CommandResult result = CommandResult.SUCCESS;
          if (output != null && !output.isBlank()) {
-            OutputCommandUtil.executeOutputCommand(invocation, output, assumeYes);
+            result = OutputCommandUtil.executeOutputCommand(invocation, output, assumeYes);
          } else {
             invocation.println(
                   "Run files are in " + runDir(invocation) + ". Use --output to save an HTML, JSON, or CSV report.");
          }
+         return result;
       }
 
       private String runDir(HyperfoilCommandInvocation invocation) {

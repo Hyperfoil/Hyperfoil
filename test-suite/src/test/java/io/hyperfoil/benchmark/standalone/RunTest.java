@@ -26,7 +26,8 @@ public class RunTest extends BaseBenchmarkTest {
    @Test
    public void testRunMain() {
       String benchmark = getBenchmarkPath("scenarios/httpRequestParameterized.hf.yaml");
-      LoadAndRun.main(new String[] { "-PSERVER_PORT=" + httpServer.actualPort(), benchmark });
+      int result = LoadAndRun.run(new String[] { "-PSERVER_PORT=" + httpServer.actualPort(), benchmark });
+      assertEquals(CommandResult.SUCCESS.getResultValue(), result);
    }
 
    @Test
@@ -65,9 +66,59 @@ public class RunTest extends BaseBenchmarkTest {
    }
 
    @Test
+   public void testRunHtmlOutputWithSpaceInName(@TempDir Path tempDir) throws IOException {
+      // a space in the output path must not break the report command invocation
+      Path reportFile = tempDir.resolve("result report.html");
+      String benchmark = getBenchmarkPath("scenarios/httpRequestParameterized.hf.yaml");
+
+      int result = new LoadAndRun().exec(new String[] { benchmark, "-PSERVER_PORT=" + httpServer.actualPort(),
+            "--output", reportFile.toString() });
+
+      assertEquals(CommandResult.SUCCESS.getResultValue(), result, "Run command should succeed.");
+      assertTrue(Files.isRegularFile(reportFile), "Expected HTML report to be created at: " + reportFile);
+   }
+
+   @Test
    public void testRunJsonOutput(@TempDir Path tempDir) throws Exception {
       Path jsonFile = testRunReportExportOutput(tempDir, ".json");
       OutputValidation.validateJsonContent(jsonFile);
+   }
+
+   @Test
+   public void testRunJsonOutputWithSpaceInName(@TempDir Path tempDir) throws Exception {
+      // a space in the output path must not break the export command invocation
+      Path jsonFile = tempDir.resolve("result file.json");
+      String benchmark = getBenchmarkPath("scenarios/httpRequestParameterized.hf.yaml");
+
+      int result = new LoadAndRun().exec(new String[] { benchmark, "-PSERVER_PORT=" + httpServer.actualPort(),
+            "--output", jsonFile.toString() });
+
+      assertEquals(CommandResult.SUCCESS.getResultValue(), result, "Run command should succeed.");
+      OutputValidation.validateJsonContent(jsonFile);
+   }
+
+   @Test
+   public void testRunFailsWhenOutputFileCannotBeWritten(@TempDir Path tempDir) {
+      // the parent directory does not exist, so writing the statistics fails
+      String benchmark = getBenchmarkPath("scenarios/httpRequestParameterized.hf.yaml");
+      Path resultFile = tempDir.resolve("missing").resolve("result.json");
+
+      int result = new LoadAndRun().exec(new String[] { benchmark, "-PSERVER_PORT=" + httpServer.actualPort(),
+            "--output", resultFile.toString() });
+
+      assertEquals(CommandResult.FAILURE.getResultValue(), result);
+   }
+
+   @Test
+   public void testRunFailsWhenHtmlReportCannotBeWritten(@TempDir Path tempDir) {
+      // the parent directory does not exist, so writing the report fails
+      String benchmark = getBenchmarkPath("scenarios/httpRequestParameterized.hf.yaml");
+      Path reportFile = tempDir.resolve("missing").resolve("report.html");
+
+      int result = new LoadAndRun().exec(new String[] { benchmark, "-PSERVER_PORT=" + httpServer.actualPort(),
+            "--output", reportFile.toString() });
+
+      assertEquals(CommandResult.FAILURE.getResultValue(), result);
    }
 
    @Test

@@ -32,8 +32,7 @@ public class Wrk2 extends WrkAbstract {
    private static final String CMD = "wrk2";
 
    public static void main(String[] args) {
-      Wrk2 wrk = new Wrk2();
-      wrk.exec(args);
+      System.exit(new Wrk2().exec(args));
    }
 
    @Override

@@ -59,11 +59,6 @@ import io.hyperfoil.impl.Util;
 
 public abstract class WrkAbstract extends BaseStandaloneCommand {
 
-   @Override
-   protected List<Class<? extends Command<HyperfoilCommandInvocation>>> getDependencyCommands() {
-      return List.of(Report.class, Export.class);
-   }
-
    //   @CommandDefinition(name = "wrk", description = "Runs a workload simulation against one endpoint using the same vm")
    public abstract class AbstractWrkCommand implements Command<HyperfoilCommandInvocation> {
       @Option(shortName = 'c', description = "Total number of HTTP connections to keep open", defaultValue = "10")
@@ -189,8 +184,9 @@ public abstract class WrkAbstract extends BaseStandaloneCommand {
          wrkCommandResult = new WrkCommandResult(run, total, seriesList);
 
          if (result) {
+            CommandResult outputResult = CommandResult.SUCCESS;
             if (output != null && !output.isBlank()) {
-               OutputCommandUtil.executeOutputCommand(invocation, output, assumeYes);
+               outputResult = OutputCommandUtil.executeOutputCommand(invocation, output, assumeYes);
             }
             if (!started && !run.get().errors.isEmpty()) {
                // here the benchmark simulation did not start, it failed during initialization
@@ -218,7 +214,7 @@ public abstract class WrkAbstract extends BaseStandaloneCommand {
                   .convert(run.histogram(testStats.phase, testStats.stepId, testStats.metric));
             List<StatisticsSummary> series = run.series(testStats.phase, testStats.stepId, testStats.metric);
             printStats(testStats.summary, histogram, series, invocation);
-            return CommandResult.SUCCESS;
+            return outputResult;
          } else {
             return CommandResult.FAILURE;
          }

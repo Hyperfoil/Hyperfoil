@@ -118,6 +118,19 @@ public class WrkTest extends BaseWrkBenchmarkTest {
             "Second wrk2 run against the same --output file must overwrite it.");
    }
 
+   @Test
+   public void testWrk2FailsWhenOutputFileCannotBeWritten(@TempDir Path tempDir) {
+      // the parent directory does not exist, so writing the statistics fails
+      // and wrk2 must report it with a non-zero exit status
+      Path resultFile = tempDir.resolve("missing").resolve("result.json");
+
+      int result = new Wrk2().exec(new String[] { "-c", "10", "-d", "5s", "-R", "20", "--latency", "--timeout", "1s",
+            "--output", resultFile.toString(), "localhost:" + httpServer.actualPort() + "/unpredictable" });
+
+      assertEquals(CommandResult.FAILURE.getResultValue(), result,
+            "wrk2 must fail when the --output file cannot be written.");
+   }
+
    private Path testWrk2ReportExportOutput(@TempDir Path tempDir, String extension) {
       Path reportFile = tempDir.resolve(UUID.randomUUID() + extension);
       assertFalse(reportFile.toFile().exists());
