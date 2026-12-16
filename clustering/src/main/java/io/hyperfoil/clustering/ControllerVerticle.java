@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.ServiceLoader;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
@@ -56,6 +57,7 @@ import io.hyperfoil.clustering.messages.StatsMessage;
 import io.hyperfoil.clustering.messenger.EventBusMessenger;
 import io.hyperfoil.clustering.messenger.IncomingMessage;
 import io.hyperfoil.clustering.messenger.Messenger;
+import io.hyperfoil.clustering.messenger.RemoteFailureException;
 import io.hyperfoil.clustering.util.PersistenceUtil;
 import io.hyperfoil.controller.CsvWriter;
 import io.hyperfoil.controller.JsonLoader;
@@ -77,7 +79,6 @@ import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
-import io.vertx.core.eventbus.ReplyException;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 
@@ -664,24 +665,20 @@ public class ControllerVerticle extends AbstractVerticle {
                   new AgentControlMessage(AgentControlMessage.Command.INITIALIZE, agent.id, run.benchmark),
                   Controller.AGENT_INIT_TIMEOUT)
                   .onComplete(reply -> {
-                     Throwable cause;
-                     if (reply.failed()) {
-                        cause = reply.cause();
-                        log.error("{} Agent {}({}) failed to initialize", run.id, agent.name, agent.deploymentId);
-                        log.error("Failure thrown on the controller (this node): ", cause);
-                     } else {
-                        Object body = reply.result();
-                        if (body instanceof ReplyException) {
-                           String msg = ((ReplyException) body).getMessage();
-                           log.error("{} Agent {}({}) failed to initialize", run.id, agent.name, agent.deploymentId);
-                           log.error("Failure thrown on the agent node (see agent log for details): {}", msg);
-                           cause = new BenchmarkExecutionException(msg);
-                        } else {
-                           log.debug("{} Agent {}({}) was initialized.", run.id, agent.name, agent.deploymentId);
-                           return;
-                        }
+                     if (reply.succeeded()) {
+                        log.debug("{} Agent {}({}) was initialized.", run.id, agent.name, agent.deploymentId);
+                        return;
                      }
                      agent.status = AgentInfo.Status.FAILED;
+                     log.error("{} Agent {}({}) failed to initialize", run.id, agent.name, agent.deploymentId);
+                     Throwable cause = reply.cause();
+                     if (cause instanceof RemoteFailureException) {
+                        String msg = cause.getMessage();
+                        log.error("Failure thrown on the agent node (see agent log for details): {}", msg);
+                        cause = new BenchmarkExecutionException(msg);
+                     } else {
+                        log.error("Failure thrown on the controller (this node): ", cause);
+                     }
                      run.errors.add(new Run.Error(agent, cause));
                      stopSimulation(run);
                   });
@@ -828,18 +825,18 @@ public class ControllerVerticle extends AbstractVerticle {
          agent.status = AgentInfo.Status.STOPPING;
          messenger.request(agent.deploymentId, new AgentControlMessage(AgentControlMessage.Command.STOP, agent.id, null))
                .onComplete(reply -> {
-                  if (reply.succeeded() && !(reply.result() instanceof Throwable)) {
+                  if (reply.succeeded()) {
                      agent.status = AgentInfo.Status.STOPPED;
                      log.info("Agent {}/{} stopped successfully.", agent.name, agent.deploymentId);
                   } else {
                      agent.status = AgentInfo.Status.FAILED;
                      log.error("Agent {}/{} failed to stop", agent.name, agent.deploymentId);
-                     Throwable cause;
-                     if (reply.result() instanceof Throwable) {
-                        cause = (Throwable) reply.result();
-                        log.error("Failure thrown on the agent node (see agent log for details): ", cause);
+                     Throwable cause = reply.cause();
+                     if (cause instanceof RemoteFailureException) {
+                        String msg = cause.getMessage();
+                        log.error("Failure thrown on the agent node (see agent log for details): {}", msg);
+                        cause = new BenchmarkExecutionException(msg);
                      } else {
-                        cause = reply.cause();
                         log.error("Failure thrown on the controller (this node): ", cause);
                      }
                      // Record it, not just log it: otherwise info.json shows no error for this agent.
@@ -1188,45 +1185,37 @@ public class ControllerVerticle extends AbstractVerticle {
 
    public void listSessions(Run run, boolean includeInactive, BiConsumer<AgentInfo, String> sessionStateHandler,
          Handler<AsyncResult<Void>> completionHandler) {
-      invokeOnAgents(run, AgentControlMessage.Command.LIST_SESSIONS, includeInactive, completionHandler, (agent, result) -> {
-         if (result.failed()) {
-            log.error("Agent {} failed listing sessions", agent, result.cause());
-            sessionStateHandler.accept(agent, "");
-         } else if (result.result() instanceof Throwable) {
-            log.error("Agent {} has thrown an error while listing sessions", agent, (Throwable) result.result());
-            sessionStateHandler.accept(agent, "");
-         } else {
-            @SuppressWarnings("unchecked")
-            List<String> sessions = (List<String>) result.result();
-            for (String state : sessions) {
-               sessionStateHandler.accept(agent, state);
-            }
+      invokeOnAgents(run, AgentControlMessage.Command.LIST_SESSIONS, includeInactive, completionHandler, (agent, body) -> {
+         @SuppressWarnings("unchecked")
+         List<String> sessions = (List<String>) body;
+         for (String state : sessions) {
+            sessionStateHandler.accept(agent, state);
          }
       });
    }
 
    public void listConnections(Run run, BiConsumer<AgentInfo, String> connectionHandler,
          Handler<AsyncResult<Void>> completionHandler) {
-      invokeOnAgents(run, AgentControlMessage.Command.LIST_CONNECTIONS, null, completionHandler, (agent, result) -> {
-         if (result.failed()) {
-            log.error("Agent {} failed listing connections", agent, result.cause());
-            connectionHandler.accept(agent, "");
-         } else if (result.result() instanceof Throwable) {
-            log.error("Agent {} has thrown an error while listing connections", agent, (Throwable) result.result());
-            connectionHandler.accept(agent, "");
-         } else {
-            @SuppressWarnings("unchecked")
-            List<String> connections = (List<String>) result.result();
-            for (String state : connections) {
-               connectionHandler.accept(agent, state);
-            }
+      invokeOnAgents(run, AgentControlMessage.Command.LIST_CONNECTIONS, null, completionHandler, (agent, body) -> {
+         @SuppressWarnings("unchecked")
+         List<String> connections = (List<String>) body;
+         for (String state : connections) {
+            connectionHandler.accept(agent, state);
          }
       });
    }
 
+   /**
+    * Sends a command to every agent that can still receive it. The first failed reply fails the
+    * completion handler, exactly once; later failures are still logged. The per-agent handler only
+    * sees succeeded replies, with the reply body as the result, and is not called once the command
+    * completed.
+    */
    private void invokeOnAgents(Run run, AgentControlMessage.Command command, Object param,
-         Handler<AsyncResult<Void>> completionHandler, BiConsumer<AgentInfo, AsyncResult<Object>> handler) {
+         Handler<AsyncResult<Void>> completionHandler, BiConsumer<AgentInfo, Object> handler) {
       AtomicInteger agentCounter = new AtomicInteger(1);
+      // Prevents calling completionHandler twice and ignores late replies after a failure.
+      AtomicBoolean completed = new AtomicBoolean();
       for (AgentInfo agent : run.agents) {
          if (agent.status.ordinal() >= AgentInfo.Status.STOPPED.ordinal()) {
             log.debug("Cannot invoke command on {}, status: {}", agent.name, agent.status);
@@ -1234,18 +1223,29 @@ public class ControllerVerticle extends AbstractVerticle {
          }
          agentCounter.incrementAndGet();
          messenger.request(agent.deploymentId, new AgentControlMessage(command, agent.id, param)).onComplete(result -> {
-            if (result.failed()) {
-               log.error("Failed to connect to agent {}", agent.name, result.cause());
-               completionHandler.handle(Future.failedFuture(result.cause()));
+            if (result.succeeded()) {
+               if (!completed.get()) {
+                  handler.accept(agent, result.result());
+                  if (agentCounter.decrementAndGet() == 0 && completed.compareAndSet(false, true)) {
+                     completionHandler.handle(Future.succeededFuture());
+                  }
+               }
             } else {
-               handler.accept(agent, result);
-               if (agentCounter.decrementAndGet() == 0) {
-                  completionHandler.handle(Future.succeededFuture());
+               Throwable cause = result.cause();
+               if (cause instanceof RemoteFailureException) {
+                  log.error("Agent {} rejected the {} command (see agent log for details): {}", agent.name, command,
+                        cause.getMessage());
+               } else {
+                  log.error("Failed to connect to agent {}", agent.name, cause);
+               }
+               if (completed.compareAndSet(false, true)) {
+                  completionHandler.handle(Future.failedFuture(cause));
                }
             }
          });
       }
-      if (agentCounter.decrementAndGet() == 0) {
+      // Remove the initial 1; complete now if no agents were called or all replied already.
+      if (agentCounter.decrementAndGet() == 0 && completed.compareAndSet(false, true)) {
          completionHandler.handle(Future.succeededFuture());
       }
    }

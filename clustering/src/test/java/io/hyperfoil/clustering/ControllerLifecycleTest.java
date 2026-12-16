@@ -2,6 +2,7 @@ package io.hyperfoil.clustering;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -20,15 +21,23 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import io.hyperfoil.api.BenchmarkExecutionException;
 import io.hyperfoil.api.config.Agent;
 import io.hyperfoil.api.config.Benchmark;
 import io.hyperfoil.api.deployment.DeployedAgent;
 import io.hyperfoil.api.deployment.Deployer;
+import io.hyperfoil.clustering.messages.AgentHello;
+import io.hyperfoil.clustering.messenger.RemoteFailureException;
 import io.hyperfoil.controller.StatisticsStore;
+import io.hyperfoil.internal.Properties;
 import io.vertx.core.AsyncResult;
 import io.vertx.core.Context;
+import io.vertx.core.DeploymentOptions;
 import io.vertx.core.Handler;
 import io.vertx.core.Vertx;
+import io.vertx.core.eventbus.ReplyException;
+import io.vertx.core.eventbus.ReplyFailure;
+import io.vertx.core.json.JsonObject;
 
 /**
  * Regression tests for the run-completion and agent-teardown paths in {@link ControllerVerticle}.
@@ -43,6 +52,9 @@ public class ControllerLifecycleTest {
    @BeforeEach
    public void before() {
       vertx = Vertx.vertx();
+      // The startup paths that register the codecs in production (Hyperfoil, LocalController) are not part
+      // of this test; register them here so every message runs over the production codecs.
+      Codecs.register(vertx);
       controller = new CountingController();
    }
 
@@ -145,6 +157,106 @@ public class ControllerLifecycleTest {
       assertEquals(1, run.errors.size());
       assertEquals("Agent failed to stop", run.errors.get(0).error.getMessage());
       assertEquals("agent-0", run.errors.get(0).agent.name);
+   }
+
+   /**
+    * A rejection by the agent must be recorded as the agent's failure, with its reason as the message:
+    * through the messenger a rejection arrives as a
+    * {@link io.hyperfoil.clustering.messenger.RemoteFailureException}, and recording it as a failure on
+    * this node would blame the controller for what the agent refused.
+    */
+   @Test
+   public void shouldRecordAnAgentRejectionAsAFailureFromTheAgentNode(@TempDir Path dir) throws Exception {
+      vertx.eventBus().consumer("init-rejecting-agent", msg -> msg.fail(1, "cannot allocate sessions"));
+      Run run = startRunThroughHello(dir, "init-rejecting-agent");
+
+      RunFailure failure = awaitRunFailure(run);
+      assertInstanceOf(BenchmarkExecutionException.class, failure.error().error,
+            "an agent rejection must be recorded as the agent's failure");
+      assertEquals("cannot allocate sessions", failure.error().error.getMessage());
+      assertEquals(AgentInfo.Status.FAILED, failure.status(), "the agent must be marked failed");
+   }
+
+   /**
+    * A failure on this node - here, nothing listens on the deployment address, so the INITIALIZE request
+    * fails with NO_HANDLERS - must keep its raw transport cause: wrapping it as a rejection would blame
+    * the agent for a message that never left the controller.
+    */
+   @Test
+   public void shouldRecordALocalFailureAsAFailureFromTheControllerNode(@TempDir Path dir) throws Exception {
+      Run run = startRunThroughHello(dir, "init-unreachable-agent");
+
+      RunFailure failure = awaitRunFailure(run);
+      assertInstanceOf(ReplyException.class, failure.error().error, "a local failure must keep its raw cause");
+      assertEquals(ReplyFailure.NO_HANDLERS, ((ReplyException) failure.error().error).failureType());
+      assertEquals(AgentInfo.Status.FAILED, failure.status(), "the agent must be marked failed");
+   }
+
+   /**
+    * A STOP the agent rejects is classified like a rejected INITIALIZE: the agent's reason is wrapped in
+    * the recorded error instead of leaking the transport exception, and the agent is marked FAILED.
+    */
+   @Test
+   public void shouldRecordAnErrorWhenAnAgentRejectsTheStop(@TempDir Path dir) throws Exception {
+      controller.init(vertx, vertx.getOrCreateContext());
+      Run run = runWithAgents(dir, AgentInfo.Status.REGISTERED);
+      run.agents.get(0).deploymentId = "stop-rejecting-agent";
+      controller.runs.put(run.id, run);
+      vertx.eventBus().consumer("stop-rejecting-agent", msg -> msg.fail(1, "cannot stop right now"));
+
+      runOnContextAndWait(controller.context(), () -> controller.stopSimulation(run));
+
+      RunFailure failure = awaitRunFailure(run);
+      assertEquals("Agent failed to stop", failure.error().error.getMessage());
+      assertInstanceOf(BenchmarkExecutionException.class, failure.error().error.getCause(),
+            "the agent's rejection must be wrapped, not leaked as the transport exception");
+      assertEquals("cannot stop right now", failure.error().error.getCause().getMessage());
+      assertEquals(AgentInfo.Status.FAILED, failure.status(), "the agent must be marked failed");
+   }
+
+   /**
+    * When several agents fail the same command, the completion handler must run once with the failure,
+    * not once per failure, and no per-agent data may be reported from a failed command.
+    */
+   @Test
+   public void shouldCompleteTheCommandOnlyOnceWhenSeveralAgentsFail(@TempDir Path dir) throws Exception {
+      controller.init(vertx, vertx.getOrCreateContext());
+      Run run = runWithAgents(dir, AgentInfo.Status.REGISTERED);
+      run.agents.get(0).deploymentId = "list-fail-a";
+      AgentInfo second = new AgentInfo("agent-1", 1);
+      second.status = AgentInfo.Status.REGISTERED;
+      second.deploymentId = "list-fail-b";
+      run.agents.add(second);
+
+      AtomicInteger completions = new AtomicInteger();
+      AtomicInteger sessionCallbacks = new AtomicInteger();
+      AtomicReference<AsyncResult<Void>> outcome = new AtomicReference<>();
+      CountDownLatch consumersRan = new CountDownLatch(2);
+      CountDownLatch failuresHandled = new CountDownLatch(1);
+      runOnContextAndWait(controller.context(), () -> {
+         vertx.eventBus().consumer("list-fail-a", msg -> {
+            msg.fail(1, "no sessions for you");
+            consumersRan.countDown();
+         });
+         vertx.eventBus().consumer("list-fail-b", msg -> {
+            msg.fail(1, "no sessions for you");
+            consumersRan.countDown();
+         });
+         controller.listSessions(run, false, (agent, state) -> sessionCallbacks.incrementAndGet(), ar -> {
+            completions.incrementAndGet();
+            outcome.set(ar);
+         });
+      });
+      assertTrue(consumersRan.await(TIMEOUT_MS, TimeUnit.MILLISECONDS), "both agents were asked");
+      // The failed replies are already queued on the controller's context; this task runs behind them,
+      // so the captured completion cannot change afterwards.
+      controller.context().runOnContext(nil -> failuresHandled.countDown());
+      assertTrue(failuresHandled.await(TIMEOUT_MS, TimeUnit.MILLISECONDS));
+      assertEquals(1, completions.get(), "the command must complete exactly once");
+      assertTrue(outcome.get().failed(), "the command must fail when every agent rejects it");
+      assertInstanceOf(RemoteFailureException.class, outcome.get().cause(), "the failure must be the agent's rejection");
+      assertEquals("no sessions for you", outcome.get().cause().getMessage());
+      assertEquals(0, sessionCallbacks.get(), "a failed command must not report session data");
    }
 
    /**
@@ -261,8 +373,12 @@ public class ControllerLifecycleTest {
    }
 
    private void runOnContextAndWait(Runnable action) throws Exception {
+      runOnContextAndWait(vertx.getOrCreateContext(), action);
+   }
+
+   private void runOnContextAndWait(Context context, Runnable action) throws Exception {
       CompletableFuture<Void> done = new CompletableFuture<>();
-      vertx.runOnContext(nil -> {
+      context.runOnContext(nil -> {
          try {
             action.run();
             done.complete(null);
@@ -273,27 +389,75 @@ public class ControllerLifecycleTest {
       done.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
    }
 
+   /** Polls on a context picked from the test thread. */
+   private void awaitOnEventLoop(String what, java.util.function.BooleanSupplier condition) throws Exception {
+      awaitOnContext(vertx.getOrCreateContext(), what, condition);
+   }
+
    /**
-    * Polls on the event loop, which is the thread the controller mutates {@code run} from - a plain read from
-    * the test thread shares no happens-before edge with those writes.
+    * Polls on the given context, the thread that mutates the state the condition reads - a plain read
+    * from the test thread shares no happens-before edge with those writes. A poll that outlives a failed
+    * wait is torn down with the vertx instance in the test's teardown.
     */
-   private void awaitOnEventLoop(String what, java.util.function.BooleanSupplier condition) {
+   private void awaitOnContext(Context context, String what, java.util.function.BooleanSupplier condition)
+         throws Exception {
       CountDownLatch satisfied = new CountDownLatch(1);
-      long timerId = vertx.setPeriodic(20, id -> {
-         if (condition.getAsBoolean()) {
-            satisfied.countDown();
-         }
+      context.runOnContext(nil -> {
+         vertx.setPeriodic(20, id -> {
+            if (condition.getAsBoolean()) {
+               vertx.cancelTimer(id);
+               satisfied.countDown();
+            }
+         });
       });
-      try {
-         if (!satisfied.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
-            throw new AssertionError("Timed out after " + TIMEOUT_MS + "ms waiting for " + what);
-         }
-      } catch (InterruptedException e) {
-         Thread.currentThread().interrupt();
-         throw new AssertionError("Interrupted waiting for " + what, e);
-      } finally {
-         vertx.cancelTimer(timerId);
+      if (!satisfied.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+         throw new AssertionError("Timed out after " + TIMEOUT_MS + "ms waiting for " + what);
       }
+   }
+
+   /**
+    * Deploys the controller and starts the run through the real registration flow: the agent says hello
+    * claiming the given deployment address, and the controller registers it and sends INITIALIZE to it.
+    */
+   private Run startRunThroughHello(Path dir, String deploymentId) throws Exception {
+      JsonObject config = new JsonObject()
+            .put(Properties.CONTROLLER_HOST, "127.0.0.1")
+            .put(Properties.CONTROLLER_PORT, 0);
+      vertx.deployVerticle(controller, new DeploymentOptions().setConfig(config))
+            .toCompletionStage().toCompletableFuture().get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+
+      Run run = runWithAgents(dir, AgentInfo.Status.STARTING);
+      CompletableFuture<Void> runAdded = new CompletableFuture<>();
+      controller.context().runOnContext(nil -> {
+         controller.runs.put(run.id, run);
+         runAdded.complete(null);
+      });
+      runAdded.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+
+      vertx.eventBus()
+            .request(Feeds.DISCOVERY, new AgentHello("agent-0", "node", deploymentId, run.id))
+            .toCompletionStage().toCompletableFuture().get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+      return run;
+   }
+
+   /** What the test asserts on, captured on the controller's context. */
+   private record RunFailure(Run.Error error, AgentInfo.Status status) {
+   }
+
+   /**
+    * Waits for the run's first error, reading the run on the controller's context: stopSimulation keeps
+    * running there after the error is recorded, and the test thread shares no happens-before edge with it.
+    */
+   private RunFailure awaitRunFailure(Run run) throws Exception {
+      AtomicReference<RunFailure> failure = new AtomicReference<>();
+      awaitOnContext(controller.context(), "the failure to be recorded", () -> {
+         if (run.errors.isEmpty()) {
+            return false;
+         }
+         failure.set(new RunFailure(run.errors.get(0), run.agents.get(0).status));
+         return true;
+      });
+      return failure.get();
    }
 
    /** Counts how often the run was handed over to be written, without writing anything. */

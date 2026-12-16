@@ -107,15 +107,15 @@ public class AgentVerticle extends AbstractVerticle {
                   if (reply.succeeded()) {
                      log.info("{} Got reply from controller.", deploymentId);
                      vertx.cancelTimer(timerId);
+                     return;
+                  }
+                  Throwable cause = reply.cause();
+                  if (cause instanceof RemoteFailureException) {
+                     // The controller rejected us; it says why. This is retryable - it happens while
+                     // the controller cannot route back to this node yet - so keep saying hello.
+                     log.info("{} Controller refused the registration: {}", deploymentId, cause.getMessage());
                   } else {
-                     if (reply.cause() instanceof RemoteFailureException) {
-                        // The controller rejected us; it says why. This is retryable - it happens while
-                        // the controller cannot route back to this node yet - so keep saying hello.
-                        log.info("{} Controller refused the registration: {}", deploymentId,
-                              reply.cause().getMessage());
-                     } else {
-                        log.info("{} Failed to register: {}", deploymentId, reply.cause());
-                     }
+                     log.info("{} Failed to register: {}", deploymentId, cause);
                   }
                });
       });
