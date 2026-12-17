@@ -81,6 +81,8 @@ handlers, parsers, `Statistics`, connections, request timeouts.
 ## Git
 
 - Do not commit, pull or push. Only do so when the user asks for it.
+- A request to change code is not a request to commit it. Leave changes in the working tree.
+- Do not amend, reset, or move branches unless the current request says so. When unsure, stop and ask.
 - Never use `git stash`: all worktrees share one stash, so a `drop` or `clear`
   can destroy another worktree's work. Keep temporary state in file copies under /tmp.
 
