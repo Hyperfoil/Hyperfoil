@@ -3,7 +3,6 @@ package io.hyperfoil.benchmark.clustering;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.util.Collections;
-import java.util.Map;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
@@ -33,14 +32,12 @@ public class MoreAgentsThanUsersTest extends BaseClusteredTest {
 
    @Test
    public void test() throws InterruptedException {
-      Map<String, String> agentOptions = System.getProperty("agent.log.trace") != null
-            ? ClusterTestProperties.agentOptions(TRACE_CONFIG)
-            : ClusterTestProperties.agentOptions();
+      String[] extras = System.getProperty("agent.log.trace") != null ? new String[] { TRACE_CONFIG } : new String[0];
       //@formatter:off
       BenchmarkBuilder benchmark = BenchmarkBuilder.builder()
             .name("test")
-            .addAgent("a1", "localhost", agentOptions)
-            .addAgent("a2", "localhost", agentOptions)
+            .addAgent("a1", "localhost", ClusterTestProperties.agentOptions(MoreAgentsThanUsersTest.class, "a1", extras))
+            .addAgent("a2", "localhost", ClusterTestProperties.agentOptions(MoreAgentsThanUsersTest.class, "a2", extras))
             .threads(2)
             .addPlugin(HttpPluginBuilder::new)
                .http()

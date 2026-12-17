@@ -1,5 +1,7 @@
 package io.hyperfoil.benchmark.clustering;
 
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.Map;
 import java.util.UUID;
 
@@ -14,8 +16,14 @@ final class ClusterTestProperties {
 
    /**
     * Options for an agent deployed by a clustered test, with any extra JVM arguments appended.
+    * <p>
+    * Each agent gets its own directory, per test class. Agents that share a directory upload jars into the same
+    * <code>agentlib</code> at the same time, and a later test with the same agent name overwrites the log.
     */
-   static Map<String, String> agentOptions(String... extraJvmArgs) {
+   static Map<String, String> agentOptions(Class<?> test, String agent, String... extraJvmArgs) {
+      Path rootDir = Properties.get(Properties.ROOT_DIR, Paths::get,
+            Paths.get(System.getProperty("java.io.tmpdir"), "hyperfoil"));
+      String dir = rootDir.resolve("agents").resolve(test.getSimpleName()).resolve(agent).toString();
 
       /*
        * The jitter watchdog reports any event loop stall over its threshold as a run error. That is a signal about
@@ -24,10 +32,13 @@ final class ClusterTestProperties {
        * threshold far enough that only a pathological stall trips it.
        */
       StringBuilder extras = new StringBuilder("-D" + Properties.JITTER_WATCHDOG_THRESHOLD + "=60000");
+      // If the agent JVM crashes, write the crash report next to the agent log, so CI uploads it.
+      // The quotes keep the path one shell word even when the directory contains spaces.
+      extras.append(" \"-XX:ErrorFile=").append(dir).append("/hs_err_pid%p.log\"");
       for (String arg : extraJvmArgs) {
          extras.append(' ').append(arg);
       }
-      return Map.of("extras", extras.toString());
+      return Map.of("extras", extras.toString(), "dir", dir);
    }
 
    static void configureClusterProperties() {
