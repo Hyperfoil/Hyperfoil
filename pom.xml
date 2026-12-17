@@ -94,7 +94,7 @@
         <version.aesh-readline>3.19.3</version.aesh-readline>
         <version.assertj>3.27.7</version.assertj>
         <version.eddsa>0.3.0</version.eddsa>
-        <version.fabric8.kubernetes-client>7.9.0</version.fabric8.kubernetes-client>
+        <version.fabric8.kubernetes-client>8.0.0</version.fabric8.kubernetes-client>
         <version.jkube.maven-plugin>1.20.0</version.jkube.maven-plugin>
         <version.hdrhistogram>2.2.2</version.hdrhistogram>
         <version.javaparser>3.28.2</version.javaparser>
@@ -103,6 +103,7 @@
         <version.metainf-services>1.11</version.metainf-services>
         <version.slf4j>2.0.20</version.slf4j>
         <version.snakeyaml>2.7</version.snakeyaml>
+        <version.snakeyaml-engine>3.1.1</version.snakeyaml-engine>
         <version.apache.sshd>2.20.1</version.apache.sshd>
         <version.jboss-logging>3.6.3.Final</version.jboss-logging>
         <version.jctools>4.0.7</version.jctools>
@@ -268,6 +269,13 @@
                 <groupId>org.yaml</groupId>
                 <artifactId>snakeyaml</artifactId>
                 <version>${version.snakeyaml}</version>
+            </dependency>
+
+            <!-- kubernetes-client-api and jackson-dataformat-yaml pull different snakeyaml-engine 3.x versions. -->
+            <dependency>
+                <groupId>org.snakeyaml</groupId>
+                <artifactId>snakeyaml-engine</artifactId>
+                <version>${version.snakeyaml-engine}</version>
             </dependency>
 
             <dependency>
