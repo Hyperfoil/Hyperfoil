@@ -88,6 +88,9 @@ Contributions to `Hyperfoil` are managed on [GitHub.com](https://github.com/Hype
 * [Feature request](https://github.com/Hyperfoil/Hyperfoil/issues)
 * [Code submission](https://github.com/Hyperfoil/Hyperfoil/pulls)
 
+We are not accepting pull requests from AI bots. You may use AI tools to assist your work,
+but every pull request must be reviewed by a human before submission.
+
 Checkout the [Contributing guide](./CONTRIBUTING.md) for more details and suggestions on how to setup the project.
 
 You can reach the community on [Zulip](http://hyperfoil.zulipchat.com).
