@@ -92,6 +92,11 @@ handlers, parsers, `Statistics`, connections, request timeouts.
 - The description states the problem, how it was reproduced, and the evidence (test output,
   before/after numbers). Label anything inferred rather than measured.
 
+## Code style
+
+- With a pattern match, put the expected case first: `if (body instanceof Foo foo) { ... } else { ... }`.
+  Do not write the negated form `if (!(body instanceof Foo foo)) { ...; return; }`.
+
 ## Writing and comments
 
 - Keep code comments simple: short sentences, plain words, no idioms.
