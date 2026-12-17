@@ -265,16 +265,24 @@ public class AgentVerticle extends AbstractVerticle {
 
    private Subscription listenOnControl() {
       return messenger.onMessage(Feeds.control(runId), message -> {
-         PhaseControlMessage controlMessage = (PhaseControlMessage) message.body();
-         if (log.isDebugEnabled()) {
-            log.debug("Received command: {}", controlMessage.command());
-         }
-         try {
-            applyControl(controlMessage);
-         } catch (Throwable t) {
-            // The exception would not reach anyone: there is no reply to fail and Vert.x does not hand it to the
-            // exception handler either. The controller would wait forever for a phase that never changes status.
-            abortRun("the " + controlMessage.command() + " control message for phase " + controlMessage.phase(), t);
+         // There is no reply to fail and Vert.x does not hand an exception to the exception handler either.
+         // Without the abort, the controller would wait forever for a phase that never changes status.
+         Object body = message.body();
+         if (body instanceof PhaseControlMessage controlMessage) {
+            try {
+               if (log.isDebugEnabled()) {
+                  log.debug("Received command: {}", controlMessage.command());
+               }
+               applyControl(controlMessage);
+            } catch (Throwable t) {
+               abortRun("the " + controlMessage.command() + " control message for phase " + controlMessage.phase(), t);
+            }
+         } else {
+            // The body is null when it could not be decoded
+            String what = body == null
+                  ? "a control message that could not be decoded (does this Agent have the same version as the Controller?)"
+                  : "an unexpected control message of type " + body.getClass().getName();
+            abortRun(what, null);
          }
       });
    }
