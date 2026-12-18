@@ -4,6 +4,7 @@ import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -11,6 +12,7 @@ import org.apache.logging.log4j.Logger;
 import io.hyperfoil.api.connection.Connection;
 import io.hyperfoil.api.session.Session;
 import io.hyperfoil.api.session.SessionStopException;
+import io.hyperfoil.core.impl.EventLoops;
 import io.hyperfoil.http.api.HttpCache;
 import io.hyperfoil.http.api.HttpConnection;
 import io.hyperfoil.http.api.HttpConnectionPool;
@@ -27,6 +29,7 @@ import io.netty.channel.ChannelPromise;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.util.AsciiString;
 import io.netty.util.CharsetUtil;
+import io.netty.util.concurrent.EventExecutor;
 
 /**
  * @author <a href="mailto:julien@julienviet.com">Julien Viet</a>
@@ -40,9 +43,14 @@ class Http1xConnection extends ChannelDuplexHandler implements HttpConnection {
    private final BiConsumer<HttpConnection, Throwable> activationHandler;
    private final boolean secure;
    private final int pipeliningLimit;
+   // Allocated once; EventLoops.run passes the request at invocation time.
+   private final Consumer<HttpRequest> closeIfInFlightFn = this::closeIfInFlight0;
 
    private HttpConnectionPool pool;
+   // Confined to the connection's event loop: set in handlerAdded, read on the request path.
    private ChannelHandlerContext ctx;
+   // Published for the session-reset close decision, which may run on another thread.
+   private volatile EventExecutor executor;
    private int aboutToSend;
    private boolean activated;
    private Status status = Status.OPEN;
@@ -58,6 +66,7 @@ class Http1xConnection extends ChannelDuplexHandler implements HttpConnection {
    @Override
    public void handlerAdded(ChannelHandlerContext ctx) {
       this.ctx = ctx;
+      this.executor = ctx.executor();
       if (ctx.channel().isActive()) {
          checkActivated(ctx);
       }
@@ -251,6 +260,14 @@ class Http1xConnection extends ChannelDuplexHandler implements HttpConnection {
 
    @Override
    public void closeIfInFlight(HttpRequest request) {
+      EventExecutor executor = this.executor;
+      assert executor != null;
+      // Run the check and close on the connection's event loop so they cannot race with
+      // completion cleanup removing the request and returning the connection to the pool.
+      EventLoops.run(executor, request, closeIfInFlightFn);
+   }
+
+   private void closeIfInFlight0(HttpRequest request) {
       if (inflights.contains(request)) {
          close();
       }

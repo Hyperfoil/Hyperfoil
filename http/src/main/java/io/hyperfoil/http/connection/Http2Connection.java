@@ -5,6 +5,7 @@ import java.util.Iterator;
 import java.util.Map;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -12,6 +13,7 @@ import org.apache.logging.log4j.Logger;
 import io.hyperfoil.api.connection.Connection;
 import io.hyperfoil.api.session.Session;
 import io.hyperfoil.api.session.SessionStopException;
+import io.hyperfoil.core.impl.EventLoops;
 import io.hyperfoil.http.api.HttpCache;
 import io.hyperfoil.http.api.HttpClientPool;
 import io.hyperfoil.http.api.HttpConnection;
@@ -45,12 +47,18 @@ class Http2Connection extends Http2EventAdapter implements HttpConnection {
    private static final Logger log = LogManager.getLogger(Http2Connection.class);
    private static final boolean trace = log.isTraceEnabled();
 
+   // Set in the constructor (via CustomHttp2ConnectionHandler#checkActivated) and read from the
+   // session's executor (e.g., in closeIfInFlight). Being final guarantees cross-thread visibility.
+   // Http1xConnection receives its context from Netty only in handlerAdded, so it keeps that field
+   // plain and publishes a separate volatile executor for the same read.
    private final ChannelHandlerContext context;
    private final io.netty.handler.codec.http2.Http2Connection connection;
    private final Http2ConnectionEncoder encoder;
    private final IntObjectMap<HttpRequest> streams = new IntObjectHashMap<>();
    private final long clientMaxStreams;
    private final boolean secure;
+   // Allocated once; EventLoops.run passes the request at invocation time.
+   private final Consumer<HttpRequest> closeIfInFlightFn = this::closeIfInFlight0;
 
    private HttpConnectionPool pool;
    private int aboutToSend;
@@ -247,7 +255,15 @@ class Http2Connection extends Http2EventAdapter implements HttpConnection {
    // existing session-reset behavior; resetting only this stream would be finer-grained.
    @Override
    public void closeIfInFlight(HttpRequest request) {
-      if (streams.containsValue(request)) {
+      assert context != null;
+      // Run the check and close on the connection's event loop so they cannot race with
+      // completion cleanup removing the stream and returning the connection to the pool.
+      EventLoops.run(context.executor(), request, closeIfInFlightFn);
+   }
+
+   private void closeIfInFlight0(HttpRequest request) {
+      // containsValue scans the whole backing array; skip the scan when it cannot match
+      if (isOpen() && !streams.isEmpty() && streams.containsValue(request)) {
          close();
       }
    }
