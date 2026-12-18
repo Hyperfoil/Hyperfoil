@@ -3,6 +3,7 @@ package io.hyperfoil.benchmark.standalone;
 import static io.hyperfoil.http.steps.HttpStepCatalog.SC;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -79,7 +80,18 @@ public class ThinkTimeTest extends BaseBenchmarkTest {
       StatisticsSnapshot stats = statisticsConsumer.stats().get("request");
       assertEquals(0, stats.invalid);
       // the thinkTime starts just after the request is completed
-      assertTrue(remaining < 0);
+      // constantRate(50) starts requests at random times by default (variance=true).
+      // - 1 ns / 50 ms: all requests can finish before the phase ends -> remaining <= 0.
+      // - 500 ms / 1000 ms: at least one request is still in thinkTime at the end -> remaining < 0.
+      if (delayNs == 1 || delayNs == TimeUnit.MILLISECONDS.toNanos(50)) {
+         assertTrue(remaining <= 0,
+               () -> "Expected phase not to finish early (" + expectedDuration + " ms), remaining=" + remaining);
+      } else if (delayNs == TimeUnit.MILLISECONDS.toNanos(500) || delayNs == TimeUnit.MILLISECONDS.toNanos(1000)) {
+         assertTrue(remaining < 0,
+               () -> "Expected phase to outlast duration (" + expectedDuration + " ms), remaining=" + remaining);
+      } else {
+         fail("Unsupported think time delay (ns): " + delayNs);
+      }
    }
 
    /**
