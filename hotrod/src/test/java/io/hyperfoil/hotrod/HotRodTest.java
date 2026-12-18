@@ -21,17 +21,17 @@ public class HotRodTest extends BaseHotRodTest {
    @Test
    public void testHotRodPut() {
       Benchmark benchmark = loadScenario("scenarios/HotRodPutTest.hf.yaml");
-      Map<String, StatisticsSnapshot> stats = runScenario(benchmark);
-      assertTrue(stats.get("example").requestCount > 0);
-      assertEquals(0, stats.get("example").connectionErrors);
+      StatisticsSnapshot stats = metricStats(runScenario(benchmark), "example");
+      assertTrue(stats.requestCount > 0);
+      assertEquals(0, stats.connectionErrors);
    }
 
    @Test
    public void testHotRodGet() {
       Benchmark benchmark = loadScenario("scenarios/HotRodTestGet.hf.yaml");
-      Map<String, StatisticsSnapshot> stats = runScenario(benchmark);
-      assertTrue(stats.get("example").requestCount > 0);
-      assertEquals(0, stats.get("example").connectionErrors);
+      StatisticsSnapshot stats = metricStats(runScenario(benchmark), "example");
+      assertTrue(stats.requestCount > 0);
+      assertEquals(0, stats.connectionErrors);
    }
 
    @Test
