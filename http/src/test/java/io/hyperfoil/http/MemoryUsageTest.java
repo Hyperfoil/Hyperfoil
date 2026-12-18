@@ -2,6 +2,7 @@ package io.hyperfoil.http;
 
 import java.util.Collections;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import javax.net.ssl.SSLException;
@@ -63,7 +64,9 @@ public class MemoryUsageTest {
    }
 
    protected void test(VertxTestContext context, HttpServerOptions serverOptions) {
-      var checkpoint = context.checkpoint(200);
+      int requests = 200;
+      var checkpoint = context.checkpoint(requests);
+      AtomicInteger remaining = new AtomicInteger(requests);
       AtomicLong seenMemoryUsage = new AtomicLong(-1);
       Handler<HttpServer> handler = server -> {
          try {
@@ -72,7 +75,7 @@ public class MemoryUsageTest {
                Session session = SessionFactory.forTesting();
                HttpRunData.initForTesting(session);
                HttpConnectionPool pool = client.next();
-               doRequest(pool, session, context, checkpoint, seenMemoryUsage);
+               doRequest(pool, session, context, checkpoint, remaining, seenMemoryUsage);
             }));
          } catch (SSLException e) {
             server.close();
@@ -94,8 +97,7 @@ public class MemoryUsageTest {
    }
 
    private void doRequest(HttpConnectionPool pool, Session session, VertxTestContext context, Checkpoint checkpoint,
-         AtomicLong seenMemoryUsage) {
-      checkpoint.flag();
+         AtomicInteger remaining, AtomicLong seenMemoryUsage) {
       // TODO: I don't know the reason for that but I couldn't refactor using Checkpoint
       // if (async.count() % 100 == 0) {
       //    System.gc();
@@ -124,8 +126,15 @@ public class MemoryUsageTest {
                   context.failNow("Buffers are not pooled");
                }
             })
-            .onCompletion(s -> pool.executor().schedule(() -> doRequest(pool, session, context, checkpoint, seenMemoryUsage), 1,
-                  TimeUnit.MILLISECONDS))
+            .onCompletion(s -> {
+               checkpoint.flag();
+               // Stop after the last request. One more flag would fail the strict checkpoint.
+               if (remaining.decrementAndGet() > 0) {
+                  pool.executor().schedule(
+                        () -> doRequest(pool, session, context, checkpoint, remaining, seenMemoryUsage), 1,
+                        TimeUnit.MILLISECONDS);
+               }
+            })
             .build();
       request.path = "/";
       request.method = HttpMethod.GET;
