@@ -8,6 +8,7 @@ even the smaller ones, are more than welcome.
 <!-- toc -->
 
 - [Legal](#legal)
+- [AI-Assisted Contributions](#ai-assisted-contributions)
 - [Reporting an issue](#reporting-an-issue)
 - [Setup](#setup)
     * [Code Style](#code-style)
@@ -20,6 +21,29 @@ even the smaller ones, are more than welcome.
 All original contributions to Hyperfoil are licensed under the
 [Apache License](https://www.apache.org/licenses/LICENSE-2.0), version 2.0 or later, or, if another license is
 specified as governing the file or directory being modified, such other license.
+
+## AI-Assisted Contributions
+
+You may use AI tools to assist your work, but we do not accept pull requests from AI bots or unreviewed
+machine-generated submissions. Contributors remain fully responsible for everything they submit.
+
+Specifically, we expect that:
+
+- **You self-review your work:** Review every part of your contribution—code, tests, commit messages, documentation,
+  and issue reports—before submitting, including curating any AI-generated output.
+- **You understand every change:** Be able to explain every line of code you changed and discuss any issue or comment
+  in detail.
+- **Your submission matches project standards:** Ensure code and documentation follow Hyperfoil's existing conventions
+  and [Code Style](#code-style).
+- **No AI co-authors:** Do not list AI tools as co-authors in commits. Only human contributors can accept
+  accountability and license contributions under the project's [license](#legal).
+- **You explain the motivation:** Bug reports and pull requests must clearly state *why* the change matters, including
+  its real-world impact rather than purely hypothetical cases.
+- **You provide a concise summary:** Pull request descriptions must open with a concise summary at the top, preferably
+  written by hand.
+
+Maintainers may close non-compliant contributions without review, and repeat violators may be restricted from
+contributing.
 
 ## Reporting an issue
 
