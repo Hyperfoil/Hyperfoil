@@ -29,7 +29,9 @@ public interface HttpConnection extends Connection {
    /**
     * Closes this connection only if the given request is still in flight on it. Used when
     * resetting a session with active requests: the connection may have already finished the
-    * request and returned to the pool, where another session can reuse it.
+    * request and returned to the pool, where another session can reuse it. Both the check and
+    * the close run on this connection's event loop, so they cannot race with the completion
+    * that removes the request and releases the connection.
     */
    void closeIfInFlight(HttpRequest request);
 

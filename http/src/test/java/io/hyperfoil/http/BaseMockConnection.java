@@ -41,7 +41,7 @@ public class BaseMockConnection implements HttpConnection {
 
    @Override
    public void closeIfInFlight(HttpRequest request) {
-      // no in-flight bookkeeping in this mock; tests that verify the ownership check override this
+      // no event loop of its own to decide on; tests that verify the ownership check override this
       close();
    }
 
