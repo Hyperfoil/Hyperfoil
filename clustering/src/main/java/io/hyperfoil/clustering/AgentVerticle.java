@@ -80,16 +80,17 @@ public class AgentVerticle extends AbstractVerticle {
 
       messenger.onMessage(deploymentId, message -> {
          try {
-            AgentControlMessage controlMessage = (AgentControlMessage) message.body();
-            if (controlMessage == null) {
-               log.error("{} Failed to decode message body", deploymentId);
+            Object body = message.body();
+            if (body instanceof AgentControlMessage controlMessage) {
+               handleAgentControlMessage(message, controlMessage);
+            } else {
+               log.error("{} Failed to decode message body (received: {})",
+                     deploymentId, body == null ? "null" : body.getClass().getName());
                message.fail("Could not decode message body. Does this Agent have the same version as the Controller?");
-               return;
             }
-            handleAgentControlMessage(message, controlMessage);
          } catch (Throwable t) {
             log.error("Processing of message failed", t);
-            message.fail(t.getMessage());
+            message.fail(Util.explainCauses(t));
          }
       });
 
