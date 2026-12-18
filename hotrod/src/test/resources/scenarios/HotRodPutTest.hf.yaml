@@ -3,7 +3,7 @@ hotrod:
 - uri: !concat [ "hotrod://", !param HOST 127.0.0.1, ":", !param PORT 11222 ]
   caches:
   - !param CACHE my-cache
-usersPerSec: 1
+usersPerSec: 10
 duration: 5s
 scenario:
 - example:
