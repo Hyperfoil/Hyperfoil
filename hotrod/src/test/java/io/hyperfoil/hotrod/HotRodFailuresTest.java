@@ -2,8 +2,6 @@ package io.hyperfoil.hotrod;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import java.util.Map;
-
 import org.infinispan.Cache;
 import org.infinispan.configuration.cache.ConfigurationBuilder;
 import org.infinispan.manager.EmbeddedCacheManager;
@@ -20,9 +18,9 @@ public class HotRodFailuresTest extends BaseHotRodTest {
    @Test
    public void testHotRodFailures() {
       Benchmark benchmark = loadScenario("scenarios/HotRodPutTest.hf.yaml");
-      Map<String, StatisticsSnapshot> stats = runScenario(benchmark);
-      assertTrue(stats.get("example").requestCount > 0);
-      assertTrue(stats.get("example").connectionErrors > 0);
+      StatisticsSnapshot stats = metricStats(runScenario(benchmark), "example");
+      assertTrue(stats.requestCount > 0);
+      assertTrue(stats.connectionErrors > 0);
    }
 
    @Override
