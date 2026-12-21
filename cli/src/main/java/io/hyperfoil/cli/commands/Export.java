@@ -25,11 +25,9 @@ public class Export extends BaseExportCommand {
    public boolean assumeYes;
 
    @Override
-   public CommandResult execute(HyperfoilCommandInvocation invocation) throws CommandException, InterruptedException {
-      ensureConnection(invocation);
-      Client.RunRef runRef = getRunRef(invocation);
+   protected CommandResult export(HyperfoilCommandInvocation invocation, Client.RunRef runRef, String defaultFilename)
+         throws CommandException, InterruptedException {
       String acceptFormat = getAcceptFormat();
-      String defaultFilename = getDefaultFilename(runRef);
       destination = CliUtil.sanitize(destination);
       String destinationFile = destination;
       Path destPath = Paths.get(destination);

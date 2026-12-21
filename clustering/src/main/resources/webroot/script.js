@@ -266,8 +266,24 @@ function addResultToWindow(commandResult) {
       receivingFileList = true
       checkFileList()
    } else if (isCommand(commandResult, DOWNLOAD_MAGIC)) {
+      // The export command prints a line like:
+      // __HYPERFOIL_DOWNLOAD_MAGIC__ /run/00042/stats/all/json 00042.json
+      // parts[0]                     parts[1]                  parts[2]
       let parts = commandResult.split(' ')
-      download(window.location + parts[1], parts[2])
+      // Aesh or a Windows controller can end the line with \r\n: cut \r and \n from the filename.
+      let filename = parts[2] ? parts[2].split(/[\r\n]/, 1)[0] : ''
+      // A line without path and filename (magic echoed into the console) has nothing to download.
+      if (parts[1] && filename) {
+         // The console is also served at /web/: resolve against the origin, not the current path.
+         download(window.location.origin + parts[1], filename)
+      } else {
+         // Tell the user nothing was downloaded instead of failing silently.
+         let warning = document.createElement('span')
+         warning.className = 'line'
+         warning.style.color = 'yellow'
+         warning.textContent = 'Incomplete download command: ' + commandResult.trim()
+         resultWindow.appendChild(warning)
+      }
       resultWindow.appendChild(command)
       command.focus();
    } else if (isCommand(commandResult, DIRECT_DOWNLOAD_MAGIC)) {
