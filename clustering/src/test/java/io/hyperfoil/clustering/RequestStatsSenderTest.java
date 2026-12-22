@@ -24,6 +24,7 @@ import io.hyperfoil.api.statistics.SessionStatistics;
 import io.hyperfoil.api.statistics.Statistics;
 import io.hyperfoil.clustering.messages.PhaseStatsCompleteMessage;
 import io.hyperfoil.clustering.messages.RequestStatsMessage;
+import io.hyperfoil.clustering.messenger.AbstractMessenger;
 import io.hyperfoil.clustering.messenger.IncomingMessage;
 import io.hyperfoil.clustering.messenger.Messenger;
 import io.hyperfoil.clustering.messenger.RemoteFailureException;
@@ -380,13 +381,13 @@ public class RequestStatsSenderTest {
 
    /**
     * Hands out one promise per request and settles nothing on its own, so the sender attaches its
-    * handlers to futures that are still pending - the shape of an asynchronous reply failure. Every
-    * request is recorded with its address and message so the test can assert what went out; the test
-    * settles the replies. Constructed with a failure, requests fail on the spot instead - the shape
-    * of a message that never reaches the wire; constructed to throw as well, requests throw on the
-    * caller's stack before any future exists.
+    * handlers to futures that are still pending, like a reply that fails later. Every request is
+    * recorded with its address and message; the test settles the replies. Built with a failure,
+    * requests fail at once, like a message that never reaches the wire. Built to throw, the
+    * primitive request methods throw on the caller's stack, and the derived overloads turn the
+    * throw into a failed reply.
     */
-   private static final class ReplyMessenger implements Messenger {
+   private static final class ReplyMessenger extends AbstractMessenger {
       /** One recorded request: the address it went to, the message it carried, the promise for its reply. */
       private record Reply(String address, Object message, Promise<String> promise) {
       }
