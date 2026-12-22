@@ -123,8 +123,9 @@ public class AgentVerticle extends AbstractVerticle {
    }
 
    /**
-    * Fails the run because a message could not be put on the wire, or could not be applied. Continuing would mean
-    * reporting numbers that silently omit whatever was dropped, so the run has to end instead.
+    * Fails the run because a message could not be put on the wire, could not be applied, or was not confirmed
+    * by the controller. Continuing would mean reporting numbers that silently omit whatever was dropped, so
+    * the run has to end instead.
     *
     * @param what the message that failed, e.g. "connection statistics"
     */
@@ -132,29 +133,52 @@ public class AgentVerticle extends AbstractVerticle {
       // This can run on the verticle context or on the runner's watchdog threads. Only the first
       // failure matters; the guard must be atomic.
       if (!abortInitiated.compareAndSet(false, true)) {
+         log.debug("{} Abort already initiated; ignoring failure handling {}", deploymentId, what, cause);
          return;
       }
       BenchmarkExecutionException error = new BenchmarkExecutionException(
             "Failure handling " + what + "; the run cannot produce valid results.", cause);
       log.error("{} Aborting the run", deploymentId, error);
-      messenger.send(Feeds.RESPONSE, new ErrorMessage(deploymentId, runId, error, true), e -> {
-         if (vertx.isClustered()) {
-            // The abort notification cannot be encoded either, so nothing we put on the bus reaches the
-            // controller. Leaving the cluster is the signal that is left: ControllerVerticle.nodeLeft
-            // marks the agent failed and stops the run.
-            log.error("{} Cannot report the failure over the event bus; leaving the cluster instead", deploymentId, e);
-            Hyperfoil.shutdownVertx(vertx);
-         } else {
-            // No cluster to leave here: in local (in-VM) mode this Vert.x instance is shared with the
-            // controller, and closing it would end the controller too. Undeploy - the same local
-            // teardown the STOP command uses - so at least the agent stops producing results that
-            // cannot be trusted. The controller is not told; it keeps the run open until that run is
-            // stopped manually.
-            log.error("{} Cannot report the failure over the event bus; undeploying the agent instead", deploymentId, e);
-            vertx.undeploy(deploymentID())
-                  .onFailure(err -> log.error("{} Cannot undeploy the agent", deploymentId, err));
-         }
-      });
+      // The controller must confirm the abort, too. A one-way send would vanish when the controller cannot
+      // decode the message, e.g. when the error carries a class it cannot load: the deploy timeout is
+      // already cancelled, the controller records nothing, and the run waits forever. The confirmed
+      // request also catches a transport that throws instead of returning a failed future; the plain
+      // two-argument request would let the throw escape after the guard above, and the agent would
+      // stay alive without ever reporting anything.
+      messenger.request(Feeds.RESPONSE, new ErrorMessage(deploymentId, runId, error, true),
+            "the abort report", (ignored, failure) -> cannotReportAbort(failure));
+   }
+
+   /**
+    * Last resort when the abort notification cannot reach the controller either. Nothing this agent reports
+    * can be trusted anymore, so it must not keep running.
+    */
+   private void cannotReportAbort(Throwable cause) {
+      if (vertx.isClustered()) {
+         // Leaving the cluster is the signal that is left: ControllerVerticle.nodeLeft
+         // marks the agent failed and stops the run.
+         log.error("{} Cannot report the failure over the event bus; leaving the cluster instead", deploymentId, cause);
+         Hyperfoil.shutdownVertx(vertx);
+      } else {
+         // No cluster to leave here: in local (in-VM) mode this Vert.x instance is shared with the
+         // controller, and closing it would end the controller too. Undeploy - the same local
+         // teardown the STOP command uses - so at least the agent stops producing results that
+         // cannot be trusted. The controller is not told; it keeps the run open until that run is
+         // stopped manually.
+         log.error("{} Cannot report the failure over the event bus; undeploying the agent instead", deploymentId, cause);
+         vertx.undeploy(deploymentID())
+               .onFailure(err -> log.error("{} Cannot undeploy the agent", deploymentId, err));
+      }
+   }
+
+   /**
+    * Reports an error the runner noticed without ending the run, e.g. a watchdog complaint. If the controller
+    * does not confirm the report the run is aborted. Package-private so tests can invoke it directly; in
+    * production only the watchdogs call it.
+    */
+   void reportRunError(Throwable error) {
+      messenger.request(Feeds.RESPONSE, new ErrorMessage(deploymentId, runId, error, false),
+            "a run error report", this::abortRun);
    }
 
    /**
@@ -191,6 +215,12 @@ public class AgentVerticle extends AbstractVerticle {
                   vertx.cancelTimer(statsTimerId);
                }
                CountDown completion = new CountDown(result -> {
+                  // Nothing is sent from here on. Any exchange failing from now on carries a
+                  // stale reply the controller already handled, and a late abort report would
+                  // mark a finished run failed. Set before the acknowledgement: a watchdog
+                  // thread can fire while it is written, and the acknowledgement itself never
+                  // aborts - its catch block only logs.
+                  abortInitiated.set(true);
                   try {
                      if (result.succeeded()) {
                         message.reply("OK");
@@ -324,9 +354,7 @@ public class AgentVerticle extends AbstractVerticle {
       Context context = vertx.getOrCreateContext();
 
       log.info("Creating SimulationRunner for {}", agentId);
-      runner = new SimulationRunner(benchmark, runId, agentId,
-            error -> messenger.send(Feeds.RESPONSE, new ErrorMessage(deploymentId, runId, error, false),
-                  e -> abortRun("a run error report", e)));
+      runner = new SimulationRunner(benchmark, runId, agentId, this::reportRunError);
       controlFeedConsumer = listenOnControl();
       requestStatsSender = new RequestStatsSender(benchmark, messenger, deploymentId, runId, this::abortRun);
       statisticsCountDown = new CountDown(1);
@@ -350,8 +378,15 @@ public class AgentVerticle extends AbstractVerticle {
                requestStatsSender.sendPhaseComplete(phase, statisticsCountDown);
                log.debug("Finish sending remaining statistics when status={}", status);
             }
+            if (error != null) {
+               // Logged here, not only in the message: if that notice is not confirmed either, the
+               // abort that follows names the notice, and the error itself would be lost otherwise.
+               log.error("{} Phase {} failed", deploymentId, phase.name(), error);
+            }
             messenger.request(Feeds.RESPONSE, new PhaseChangeMessage(deploymentId, runId, phase.name(), status,
-                  sessionLimitExceeded, cpuUsage, error, globalData)).onComplete(ar -> {
+                  sessionLimitExceeded, cpuUsage, error, globalData),
+                  "the phase-change notice for phase " + phase.name(), this::abortRun)
+                  .onComplete(ar -> {
                      if (ar.succeeded()) {
                         future.complete(null);
                      } else {
@@ -381,11 +416,19 @@ public class AgentVerticle extends AbstractVerticle {
 
       runner.openConnections(vertx::executeBlocking, result -> {
          if (result.succeeded()) {
-            messenger.send(Feeds.RESPONSE, new AgentReadyMessage(deploymentId, runId),
-                  e -> abortRun("the agent-ready notification", e));
+            messenger.request(Feeds.RESPONSE, new AgentReadyMessage(deploymentId, runId),
+                  "the agent-ready notification", this::abortRun);
          } else {
-            messenger.send(Feeds.RESPONSE, new ErrorMessage(deploymentId, runId, result.cause(), true),
-                  e -> abortRun("the connection-failure report", e));
+            // Logged here, not only in the ErrorMessage: if that report is not confirmed either,
+            // the abort that follows names the report, and the connection error itself would be
+            // lost otherwise.
+            log.error("{} Cannot open connections", deploymentId, result.cause());
+            // The guard is set only once the report is accepted: a rejected report must still fall
+            // back to abortRun. Once accepted, the controller tears the run down, and a later
+            // failure must not send a second fatal report for a run that is already finished.
+            messenger.request(Feeds.RESPONSE, new ErrorMessage(deploymentId, runId, result.cause(), true),
+                  "the connection-failure report", this::abortRun)
+                  .onSuccess(ignored -> abortInitiated.set(true));
          }
       });
    }
