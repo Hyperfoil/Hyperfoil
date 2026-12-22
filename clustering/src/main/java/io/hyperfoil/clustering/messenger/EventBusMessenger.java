@@ -29,7 +29,7 @@ import io.vertx.core.spi.cluster.NodeListener;
  * This class is not on the benchmark hot path; it only carries control messages (per phase change, per
  * statistics period) between the controller and the agents.
  */
-public class EventBusMessenger implements Messenger {
+public class EventBusMessenger extends AbstractMessenger {
    private final Vertx vertx;
    private final EventBus eb;
 

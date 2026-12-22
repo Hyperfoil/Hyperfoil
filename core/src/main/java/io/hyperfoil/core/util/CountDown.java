@@ -4,6 +4,11 @@ import io.vertx.core.AsyncResult;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
 
+/**
+ * A count that fires its handler when it reaches zero. Not thread-safe: create, increment and
+ * count down from one thread or context. Using a count that already fired throws
+ * {@link IllegalStateException}.
+ */
 public class CountDown implements Handler<AsyncResult<Void>> {
    private Handler<AsyncResult<Void>> handler;
    private int value;
