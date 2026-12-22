@@ -13,10 +13,21 @@ import io.hyperfoil.api.session.SequenceInstance;
 import io.hyperfoil.api.session.Session;
 import io.hyperfoil.api.session.SessionStopException;
 import io.hyperfoil.api.statistics.Statistics;
+import io.hyperfoil.core.impl.EventLoops;
 import io.hyperfoil.http.HttpRequestPool;
 import io.hyperfoil.http.statistics.HttpStats;
 import io.netty.buffer.ByteBuf;
+import io.netty.util.concurrent.EventExecutor;
 
+/**
+ * A single HTTP request with its response handlers.
+ * <p>
+ * The connection parses the response and calls {@link #onStatus}. The handlers run on the
+ * session's executor: inline when the caller is already on that executor, queued on it
+ * otherwise. Sessions share the event loop with their connections, so the inline path is
+ * the common case. The executor runs the queued events in order, so the handlers see the
+ * events in the order the connection parsed them.
+ */
 public class HttpRequest extends Request {
    public static final Logger log = LogManager.getLogger(HttpRequest.class);
 
@@ -162,5 +173,116 @@ public class HttpRequest extends Request {
    @Override
    public long getFiredTimestampMillis(Session session) {
       return this.firedTimestampMillis();
+   }
+
+   /**
+    * Passes the response status to the handlers. The handlers run inline when the caller is
+    * on the session's executor, and are queued on it otherwise. A completed request ignores
+    * the status.
+    */
+   public void onStatus(int status, String reason) {
+      EventExecutor executor = session.executor();
+      if (executor.inEventLoop()) {
+         status0(status, reason);
+      } else {
+         EventLoops.runQueued(executor, new ResponseEvent(this).setStatus(status, reason));
+      }
+   }
+
+   private void status0(int status, String reason) {
+      if (isCompleted()) {
+         // The request completed before this status arrived, e.g. it timed out. The code
+         // that completed the request also releases it.
+         return;
+      }
+      enter();
+      try {
+         handlers().handleStatus(this, status, reason);
+      } finally {
+         exit();
+      }
+      session.proceed();
+   }
+
+   /**
+    * Cancels the request after a handler failed. When the handlers run inline, the failure
+    * reaches the connection pipeline, and the pipeline closes the connection and cancels the
+    * in-flight requests. When the event is queued, this method does the same work.
+    * <p>
+    * The connection is read before {@link #cancel(Throwable)} because cancel clears it. The
+    * close check runs on the connection's event loop, inside {@code closeIfInFlight}.
+    * <p>
+    * When the session was stopped, the reset inside {@code session.stop()} already completed
+    * and released this request, so this method does nothing. The request is not reused in
+    * between: after the release, {@code session.proceed()} only schedules the session task,
+    * and that task runs later.
+    */
+   private void cancelIfStillRunning(Throwable cause) {
+      if (isRunning()) {
+         HttpConnection connection = connection();
+         if (connection != null) {
+            connection.closeIfInFlight(this);
+         }
+         cancel(cause);
+      }
+   }
+
+   /**
+    * Created only on the queued path. The inline path does not create events.
+    */
+   private static final class ResponseEvent implements EventLoops.Droppable {
+      private static final int STATUS = 0;
+
+      final HttpRequest request;
+      int type;
+      int status;
+      String reason;
+
+      ResponseEvent(HttpRequest request) {
+         this.request = request;
+      }
+
+      ResponseEvent setStatus(int status, String reason) {
+         this.type = STATUS;
+         this.status = status;
+         this.reason = reason;
+         return this;
+      }
+
+      @Override
+      public void run() {
+         try {
+            switch (type) {
+               case STATUS:
+                  request.status0(status, reason);
+                  break;
+               default:
+                  throw new IllegalStateException("Unknown event type " + type);
+            }
+         } catch (SessionStopException e) {
+            // session.stop() throws this exception. The reset inside stop() already completed
+            // and released this request, so cancelIfStillRunning does nothing. A handler can
+            // also throw this exception without stopping the session; then the request is
+            // still in flight, and cancelIfStillRunning cancels it.
+            log.debug("#{} Session stopped while dispatching response event", request.session.uniqueId());
+            request.cancelIfStillRunning(e);
+         } catch (Throwable t) {
+            log.error(new FormattedMessage("#{} Failed to dispatch response event", request.session.uniqueId()), t);
+            // A handler failed. cancelIfStillRunning closes the connection if the request is
+            // in flight, and cancels the request. It does nothing if the request is already
+            // completed, e.g. when a finally block threw after session.stop().
+            request.cancelIfStillRunning(t);
+         }
+      }
+
+      @Override
+      public void onDrop() {
+         // The status event holds nothing that must be released.
+      }
+
+      @Override
+      public String toString() {
+         return "ResponseEvent{type=" + type + ", request=" + request + "}";
+      }
    }
 }
