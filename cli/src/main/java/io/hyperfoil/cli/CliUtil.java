@@ -21,9 +21,13 @@
 package io.hyperfoil.cli;
 
 import java.io.BufferedReader;
+import java.io.Console;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -43,6 +47,9 @@ import io.hyperfoil.cli.context.HyperfoilCommandInvocation;
 import io.hyperfoil.controller.Client;
 
 public final class CliUtil {
+   // Console#isTerminal exists from JDK 22 on; the build targets Java 21.
+   private static final MethodHandle IS_TERMINAL_FUNCTION = findIsTerminal();
+
    private CliUtil() {
    }
 
@@ -64,11 +71,38 @@ public final class CliUtil {
    }
 
    /**
-    * Outside an interactive terminal (CI, containers, piped input) there is nobody to answer a
-    * prompt, so callers should assume yes
+    * Returns whether this JVM has a controlling terminal (stdin and stdout both attached to a TTY).
+    * Processes started in CI, containers, as services, or with piped input have none.
+    * <p>
+    * JDK 22 to 24 can return a non-null console even when the streams are piped, and only
+    * Console#isTerminal() tells them apart. That method does not exist on Java 21, where
+    * Hyperfoil compiles, so it is looked up reflectively: without it, a non-null console
+    * is taken as a terminal.
     */
-   public static boolean hasInteractiveTerminal() {
-      return System.console() != null;
+   public static boolean hasControllingTerminal() {
+      Console console = System.console();
+      if (console == null) {
+         return false;
+      }
+      if (IS_TERMINAL_FUNCTION == null) {
+         return true;
+      }
+      try {
+         return (boolean) IS_TERMINAL_FUNCTION.invokeExact(console);
+      } catch (Throwable t) {
+         return true;
+      }
+   }
+
+   // Package-private for the test: a typo in the name or MethodType would silently
+   // disable the isTerminal() call and fall back to treating any console as a terminal.
+   static MethodHandle findIsTerminal() {
+      try {
+         return MethodHandles.publicLookup().findVirtual(
+               Console.class, "isTerminal", MethodType.methodType(boolean.class));
+      } catch (NoSuchMethodException | IllegalAccessException e) {
+         return null;
+      }
    }
 
    public static boolean isPortListening(String hostname, int port) {
