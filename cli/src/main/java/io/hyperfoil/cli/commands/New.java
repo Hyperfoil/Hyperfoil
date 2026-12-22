@@ -35,9 +35,8 @@ public class New extends ServerCommand {
       if (template == null) {
          invocation.println("No template was specified, available templates: ");
          invocation.println("    " + String.join(", ", TEMPLATES));
-         invocation.print("Please select a template or keep empty for 'empty' benchmark: ");
          try {
-            template = invocation.inputLine();
+            template = invocation.ask("Please select a template or keep empty for 'empty' benchmark: ");
             if (template.isBlank()) {
                template = "empty";
             }

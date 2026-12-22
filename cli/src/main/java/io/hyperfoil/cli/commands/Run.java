@@ -97,7 +97,8 @@ public class Run extends ParamsCommand {
       return CommandResult.SUCCESS;
    }
 
-   protected boolean onMissingFile(HyperfoilCommandInvocation invocation, String file, ProvidedBenchmarkData data) {
+   protected boolean onMissingFile(HyperfoilCommandInvocation invocation, String file, ProvidedBenchmarkData data)
+         throws CommandException {
       try {
          Path path = CliUtil.getLocalFileForUpload(invocation, file);
          // if user does not provide uploaded file we will still run it and let the server fail

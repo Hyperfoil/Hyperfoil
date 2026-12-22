@@ -14,12 +14,12 @@ public abstract class BaseEditCommand extends BenchmarkCommand {
    @OptionList(name = "extra-files", shortName = 'f', description = "Extra files for upload (comma-separated) in case this benchmark is a template and files won't be auto-detected. Example: --extra-files foo.txt,bar.txt")
    protected List<String> extraFiles;
 
-   protected ConflictResolution askForConflictResolution(HyperfoilCommandInvocation invocation) {
+   protected ConflictResolution askForConflictResolution(HyperfoilCommandInvocation invocation) throws CommandException {
       invocation.println("Conflict: the benchmark was modified while being edited.");
       try {
          for (;;) {
-            invocation.print("Options: [C]ancel edit, [r]etry edits, [o]verwrite: ");
-            switch (invocation.inputLine().trim().toLowerCase()) {
+            String answer = invocation.ask("Options: [C]ancel edit, [r]etry edits, [o]verwrite: ");
+            switch (answer.trim().toLowerCase()) {
                case "":
                case "c":
                   invocation.println("Edit cancelled.");

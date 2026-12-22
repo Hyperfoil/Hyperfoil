@@ -177,10 +177,10 @@ public abstract class ServerCommand implements Command<HyperfoilCommandInvocatio
       }
    }
 
-   private boolean updatePassword(HyperfoilCommandInvocation invocation, HyperfoilCliContext ctx) {
+   boolean updatePassword(HyperfoilCommandInvocation invocation, HyperfoilCliContext ctx) throws CommandException {
       try {
-         String password = invocation.inputLine(new Prompt("password: ", '*'));
-         if (password == null || password.isEmpty()) {
+         String password = invocation.ask("password: ", '*');
+         if (password.isEmpty()) {
             invocation.println("Empty password, not connecting.");
             ctx.client().close();
             ctx.setClient(null);
@@ -193,6 +193,10 @@ public abstract class ServerCommand implements Command<HyperfoilCommandInvocatio
          ctx.setClient(null);
          invocation.println("Not connected.");
          return false;
+      } catch (CommandException e) {
+         ctx.client().close();
+         ctx.setClient(null);
+         throw e;
       }
    }
 

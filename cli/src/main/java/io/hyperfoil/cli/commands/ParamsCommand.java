@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 
+import org.aesh.command.CommandException;
 import org.aesh.command.option.Option;
 import org.aesh.command.option.OptionGroup;
 import org.aesh.command.option.OptionList;
@@ -46,14 +47,19 @@ public abstract class ParamsCommand extends BenchmarkCommand {
    }
 
    protected boolean readParams(HyperfoilCommandInvocation invocation, List<String> missingParams,
-         Map<String, String> currentParams) {
-      if (!missingParams.isEmpty()) {
-         invocation.println("This benchmark is a template with these mandatory parameters that haven't been set:");
+         Map<String, String> currentParams) throws CommandException {
+      if (missingParams.isEmpty()) {
+         return true;
       }
+      if (!invocation.context().canPromptUser()) {
+         throw new CommandException("Cannot ask for template parameters " + missingParams
+               + " that are not set: nobody can answer in this session. "
+               + "Set the parameters with the 'param' (-P) option.");
+      }
+      invocation.println("This benchmark is a template with these mandatory parameters that haven't been set:");
       for (String param : missingParams) {
-         invocation.print(param + ": ");
          try {
-            currentParams.put(param, invocation.getShell().readLine());
+            currentParams.put(param, invocation.ask(param + ": "));
          } catch (InterruptedException e) {
             return false;
          }

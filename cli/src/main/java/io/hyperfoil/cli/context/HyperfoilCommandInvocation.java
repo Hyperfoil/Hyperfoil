@@ -108,6 +108,45 @@ public class HyperfoilCommandInvocation implements CommandInvocation {
       return commandInvocation.inputLine(prompt);
    }
 
+   /**
+    * Prints a question that must be answered and returns the answer. Unlike a confirmation
+    * this must not guess an answer: when nobody can answer (CI, containers, piped
+    * input) or the input ends, this throws and the command fails instead of proceeding.
+    */
+   public String ask(String prompt) throws CommandException, InterruptedException {
+      if (!context.canPromptUser()) {
+         throw cannotAsk(prompt);
+      }
+      print(prompt);
+      return requireAnswer(prompt, inputLine());
+   }
+
+   /**
+    * Same as {@link #ask(String)} but the answer is not echoed, e.g. for passwords.
+    */
+   public String ask(String prompt, Character mask) throws CommandException, InterruptedException {
+      if (!context.canPromptUser()) {
+         throw cannotAsk(prompt);
+      }
+      return requireAnswer(prompt, inputLine(new Prompt(prompt, mask)));
+   }
+
+   private CommandException cannotAsk(String prompt) {
+      return new CommandException(
+            "Cannot ask '" + prompt.trim() + "': nobody can answer in this session.");
+   }
+
+   private CommandException inputEnded(String prompt) {
+      return new CommandException("Cannot ask '" + prompt.trim() + "': the input ended.");
+   }
+
+   private String requireAnswer(String prompt, String line) throws CommandException {
+      if (line == null) {
+         throw inputEnded(prompt);
+      }
+      return line;
+   }
+
    @Override
    public void executeCommand(String input) throws CommandNotFoundException,
          CommandLineParserException, OptionValidatorException,

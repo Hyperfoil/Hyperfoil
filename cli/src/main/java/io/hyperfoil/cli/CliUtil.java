@@ -40,6 +40,7 @@ import java.util.function.BinaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import org.aesh.command.CommandException;
 import org.aesh.io.FileResource;
 import org.aesh.io.Resource;
 
@@ -167,15 +168,16 @@ public final class CliUtil {
       };
    }
 
-   public static Path getLocalFileForUpload(HyperfoilCommandInvocation invocation, String file) throws InterruptedException {
+   public static Path getLocalFileForUpload(HyperfoilCommandInvocation invocation, String file)
+         throws InterruptedException, CommandException {
       File ff = new File(file);
       if (ff.exists()) {
          if (!ff.canRead()) {
-            invocation.print("File " + file + " cannot be read, provide another path or leave empty to skip: ");
-            return askForFile(invocation, file);
+            return askForFile(invocation, "File " + file + " cannot be read, provide another path or leave empty to skip: ",
+                  file);
          } else {
-            invocation.print("Upload file " + file + "? [y/N] ");
-            switch (invocation.inputLine().trim().toLowerCase()) {
+            String answer = invocation.ask("Upload file " + file + "? [y/N] ");
+            switch (answer.trim().toLowerCase()) {
                case "y":
                case "yes":
                   return ff.toPath();
@@ -184,27 +186,28 @@ public final class CliUtil {
             }
          }
       } else if (!ff.isAbsolute()) {
-         invocation.print("Non-absolute path " + file + ", provide absolute path or leave empty to skip: ");
-         return askForFile(invocation, file);
+         return askForFile(invocation,
+               "Non-absolute path " + file + ", provide absolute path or leave empty to skip: ", file);
       } else {
          invocation.println("Ignoring file " + file + " as it doesn't exist on local file system.");
       }
       return null;
    }
 
-   private static Path askForFile(HyperfoilCommandInvocation invocation, String file) throws InterruptedException {
+   private static Path askForFile(HyperfoilCommandInvocation invocation, String prompt, String file)
+         throws InterruptedException, CommandException {
       File ff;
       for (;;) {
-         String path = invocation.inputLine().trim();
+         String path = invocation.ask(prompt).trim();
          if (path.isEmpty()) {
             invocation.println("Ignoring file " + file + ".");
             return null;
          }
          ff = new File(path);
          if (!ff.exists()) {
-            invocation.println("Invalid path " + path + ", retry or leave empty to skip: ");
+            prompt = "Invalid path " + path + ", retry or leave empty to skip: ";
          } else if (!ff.canRead()) {
-            invocation.println("Cannot read file " + path + ", retry or leave empty to skip: ");
+            prompt = "Cannot read file " + path + ", retry or leave empty to skip: ";
          } else {
             return ff.toPath();
          }
