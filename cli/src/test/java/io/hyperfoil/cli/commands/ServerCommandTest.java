@@ -1,6 +1,7 @@
 package io.hyperfoil.cli.commands;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
@@ -12,12 +13,14 @@ import static org.mockito.Mockito.when;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.aesh.command.CommandException;
 import org.aesh.command.CommandResult;
 import org.aesh.command.shell.Shell;
 import org.junit.jupiter.api.Test;
 
 import io.hyperfoil.cli.context.HyperfoilCliContext;
 import io.hyperfoil.cli.context.HyperfoilCommandInvocation;
+import io.hyperfoil.client.RestClient;
 
 public class ServerCommandTest {
 
@@ -66,6 +69,51 @@ public class ServerCommandTest {
       when(shell.readLine()).thenReturn(null);
 
       assertFalse(new TestCommand().confirm(invocation(ctx, shell, new ArrayList<>()), "question [y/N]: "));
+   }
+
+   @Test
+   public void updatePasswordDropsTheClientWhenNobodyCanAnswer() throws Exception {
+      // The connect flow must not keep an unusable client when the password question
+      // cannot be asked (CI, containers, piped input) or the input ends.
+      HyperfoilCliContext ctx = mock(HyperfoilCliContext.class);
+      RestClient client = mock(RestClient.class);
+      when(ctx.client()).thenReturn(client);
+      HyperfoilCommandInvocation invocation = mock(HyperfoilCommandInvocation.class);
+      when(invocation.ask("password: ", '*'))
+            .thenThrow(new CommandException("nobody can answer in this session."));
+
+      assertThrows(CommandException.class, () -> new TestCommand().updatePassword(invocation, ctx));
+
+      verify(client).close();
+      verify(ctx).setClient(null);
+   }
+
+   @Test
+   public void updatePasswordSetsThePasswordWhenTheUserAnswers() throws Exception {
+      HyperfoilCliContext ctx = mock(HyperfoilCliContext.class);
+      RestClient client = mock(RestClient.class);
+      when(ctx.client()).thenReturn(client);
+      HyperfoilCommandInvocation invocation = mock(HyperfoilCommandInvocation.class);
+      when(invocation.ask("password: ", '*')).thenReturn("secret");
+
+      assertTrue(new TestCommand().updatePassword(invocation, ctx));
+
+      verify(client).setPassword("secret");
+      verify(client, never()).close();
+   }
+
+   @Test
+   public void updatePasswordDropsTheClientWhenInterrupted() throws Exception {
+      HyperfoilCliContext ctx = mock(HyperfoilCliContext.class);
+      RestClient client = mock(RestClient.class);
+      when(ctx.client()).thenReturn(client);
+      HyperfoilCommandInvocation invocation = mock(HyperfoilCommandInvocation.class);
+      when(invocation.ask("password: ", '*')).thenThrow(new InterruptedException());
+
+      assertFalse(new TestCommand().updatePassword(invocation, ctx));
+
+      verify(client).close();
+      verify(ctx).setClient(null);
    }
 
    private HyperfoilCommandInvocation invocation(HyperfoilCliContext ctx, Shell shell, List<String> printed) {

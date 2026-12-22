@@ -224,9 +224,10 @@ public class HyperfoilCliContext {
    /**
     * Is there a user this session can prompt (e.g. the overwrite question)?
     * This implementation asks the local terminal: without a controlling terminal
-    * (CI, containers, piped input) there is nobody to ask. Sessions whose user is
-    * remote override it: the web console always has its browser user, and aesh reads
-    * the browser answer through the websocket.
+    * (CI, containers, piped input) there is nobody to ask: confirmations that may
+    * proceed assume yes, questions that must be answered fail the command.
+    * Sessions whose user is remote override it: the web console always has its
+    * browser user, and aesh reads the browser answer through the websocket.
     */
    public boolean canPromptUser() {
       return CliUtil.hasControllingTerminal();

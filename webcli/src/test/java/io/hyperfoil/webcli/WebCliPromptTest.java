@@ -18,6 +18,7 @@ import java.util.function.BooleanSupplier;
 import org.aesh.AeshConsoleRunner;
 import org.aesh.command.Command;
 import org.aesh.command.CommandDefinition;
+import org.aesh.command.CommandException;
 import org.aesh.command.CommandResult;
 import org.aesh.command.settings.Settings;
 import org.junit.jupiter.api.AfterEach;
@@ -202,6 +203,51 @@ public class WebCliPromptTest {
       return String.join("", frames).contains(text);
    }
 
+   @Test
+   public void browserUserAnswersTheRequiredQuestionOverTheWebsocket() throws Exception {
+      WebCLI webCli = webCliWithPromptCommand();
+      webCli.handle(socket);
+      Handler<String> onText = capturedTextHandler(socket);
+      AskCommand.finished = new CountDownLatch(1);
+
+      onText.handle("ask-me\n");
+
+      awaitUntil("the question on the browser", () -> sentToBrowser("Please answer"));
+      onText.handle("42\n");
+
+      assertTrue(AskCommand.finished.await(TIMEOUT_MS, TimeUnit.MILLISECONDS),
+            "the command must finish after the browser answered; frames so far: " + frames);
+      awaitUntil("the command's outcome on the browser", () -> sentToBrowser("ask-me got the answer 42"));
+   }
+
+   @Test
+   public void eofFromTheBrowserFailsTheRequiredQuestion() throws Exception {
+      WebCLI webCli = webCliWithPromptCommand();
+      webCli.handle(socket);
+      Handler<String> onText = capturedTextHandler(socket);
+      AskCommand.finished = new CountDownLatch(1);
+
+      onText.handle("ask-me\n");
+
+      awaitUntil("the question on the browser", () -> sentToBrowser("Please answer"));
+      // Ctrl+D: the input ends while the question is pending. A question that must be
+      // answered must fail the command instead of proceeding on a guessed answer.
+      onText.handle("\u0004");
+
+      assertTrue(AskCommand.finished.await(TIMEOUT_MS, TimeUnit.MILLISECONDS),
+            "the command must end when the input ends; frames so far: " + frames);
+      awaitUntil("the failure on the browser", () -> sentToBrowser("the input ended"));
+      assertFalse(String.join("", frames).contains("got the answer"),
+            "the command must not proceed when the input ends");
+      // The session survives the failed command and still runs commands.
+      PromptCommand.answered = new CountDownLatch(1);
+      onText.handle("prompt-me\n");
+      awaitUntil("the confirmation question on the browser", () -> sentToBrowser("[y/N]"));
+      onText.handle("y\n");
+      assertTrue(PromptCommand.answered.await(TIMEOUT_MS, TimeUnit.MILLISECONDS),
+            "the session must still run commands after the failed one; frames so far: " + frames);
+   }
+
    private ServerWebSocket mockSocket(List<String> frames) {
       ServerWebSocket webSocket = mock(ServerWebSocket.class);
       when(webSocket.query()).thenReturn("prompt-test");
@@ -262,6 +308,7 @@ public class WebCliPromptTest {
          protected List<Class<? extends Command>> getCommands() {
             List<Class<? extends Command>> commands = super.getCommands();
             commands.add(PromptCommand.class);
+            commands.add(AskCommand.class);
             return commands;
          }
       };
@@ -286,6 +333,29 @@ public class WebCliPromptTest {
             // Count down also when an interrupt ends the command: the tests only
             // wait for the command to end.
             answered.countDown();
+         }
+      }
+   }
+
+   /**
+    * Asks a question that must be answered like the upload and template questions do.
+    * The browser user answers over the websocket; when the input ends the command
+    * fails instead of proceeding on a guessed answer.
+    */
+   @CommandDefinition(name = "ask-me", description = "Asks a question that must be answered.")
+   public static class AskCommand extends ServerCommand {
+      static volatile CountDownLatch finished;
+
+      @Override
+      public CommandResult execute(HyperfoilCommandInvocation invocation) throws CommandException, InterruptedException {
+         try {
+            String answer = invocation.ask("Please answer: ");
+            invocation.println("ask-me got the answer " + answer);
+            return CommandResult.SUCCESS;
+         } finally {
+            // Count down also when a failure ends the command: the tests only
+            // wait for the command to end.
+            finished.countDown();
          }
       }
    }

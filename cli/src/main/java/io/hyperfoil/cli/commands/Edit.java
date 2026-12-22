@@ -89,6 +89,9 @@ public class Edit extends BaseEditCommand {
                         } else {
                            data.ignoredFiles.add(e.file);
                         }
+                     } catch (CommandException e2) {
+                        sourceFile.delete();
+                        throw e2;
                      } catch (InterruptedException e2) {
                         invocation.println("Edits cancelled.");
                         sourceFile.delete();
@@ -110,16 +113,7 @@ public class Edit extends BaseEditCommand {
             break;
          } catch (ParserException | BenchmarkDefinitionException e) {
             invocation.error(e);
-            invocation.print("Retry edits? [Y/n] ");
-            try {
-               switch (invocation.inputLine().trim().toLowerCase()) {
-                  case "n":
-                  case "no":
-                     return CommandResult.FAILURE;
-               }
-            } catch (InterruptedException ie) {
-               invocation.println("Edits cancelled.");
-               sourceFile.delete();
+            if (!retryEdits(invocation, sourceFile)) {
                return CommandResult.FAILURE;
             }
             data = new ProvidedBenchmarkData(extraData);
@@ -140,7 +134,7 @@ public class Edit extends BaseEditCommand {
          sourceFile.delete();
       } catch (RestClientException e) {
          if (e.getCause() instanceof Client.EditConflictException) {
-            switch (askForConflictResolution(invocation)) {
+            switch (resolveConflict(invocation, sourceFile)) {
                case CANCEL:
                   invocation.println("You can find your edits in " + sourceFile);
                   return CommandResult.SUCCESS;
@@ -162,6 +156,44 @@ public class Edit extends BaseEditCommand {
       }
       invocation.println("Benchmark " + newSource.name + " updated.");
       return CommandResult.SUCCESS;
+   }
+
+   /**
+    * Asks whether to fix the parse errors in another edit; false ends the command.
+    * When the question cannot be asked the command fails and the file with the
+    * edits is deleted.
+    */
+   @SuppressWarnings("ResultOfMethodCallIgnored")
+   boolean retryEdits(HyperfoilCommandInvocation invocation, File sourceFile) throws CommandException {
+      try {
+         String answer = invocation.ask("Retry edits? [Y/n] ");
+         switch (answer.trim().toLowerCase()) {
+            case "n":
+            case "no":
+               return false;
+         }
+         return true;
+      } catch (InterruptedException ie) {
+         invocation.println("Edits cancelled.");
+         sourceFile.delete();
+         return false;
+      } catch (CommandException e) {
+         sourceFile.delete();
+         throw e;
+      }
+   }
+
+   /**
+    * Resolves an upload conflict by asking the user; when the question cannot be
+    * asked the command fails and the user is told where the edits are kept.
+    */
+   ConflictResolution resolveConflict(HyperfoilCommandInvocation invocation, File sourceFile) throws CommandException {
+      try {
+         return askForConflictResolution(invocation);
+      } catch (CommandException e) {
+         invocation.println("You can find your edits in " + sourceFile);
+         throw e;
+      }
    }
 
 }

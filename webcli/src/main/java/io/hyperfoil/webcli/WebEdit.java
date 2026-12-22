@@ -61,8 +61,8 @@ public class WebEdit extends BaseEditCommand {
                   } catch (BenchmarkData.MissingFileException e) {
                      try {
                         if (source.files.contains(BenchmarkData.sanitize(e.file))) {
-                           invocation.print("Re-upload file " + e.file + "? [y/N] ");
-                           switch (invocation.inputLine().trim().toLowerCase()) {
+                           String answer = invocation.ask("Re-upload file " + e.file + "? [y/N] ");
+                           switch (answer.trim().toLowerCase()) {
                               case "y":
                               case "yes":
                                  filesData.files.put(e.file, context.loadFile(invocation, e.file));
@@ -89,9 +89,9 @@ public class WebEdit extends BaseEditCommand {
             break;
          } catch (ParserException | BenchmarkDefinitionException e) {
             invocation.error(e);
-            invocation.print("Retry edits? [Y/n] ");
             try {
-               switch (invocation.inputLine().trim().toLowerCase()) {
+               String answer = invocation.ask("Retry edits? [Y/n] ");
+               switch (answer.trim().toLowerCase()) {
                   case "n":
                   case "no":
                      return CommandResult.FAILURE;
