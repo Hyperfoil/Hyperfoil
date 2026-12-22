@@ -18,6 +18,7 @@ import io.hyperfoil.api.session.Session;
 import io.hyperfoil.api.session.WriteAccess;
 import io.hyperfoil.core.impl.PhaseInstanceImpl;
 import io.hyperfoil.core.util.Unique;
+import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.ImmediateEventExecutor;
 
 public final class SessionFactory {
@@ -41,6 +42,15 @@ public final class SessionFactory {
    }
 
    public static Session forTesting(WriteAccess... accesses) {
+      return forTesting(ImmediateEventExecutor.INSTANCE, accesses);
+   }
+
+   /**
+    * Creates a session for tests, attached to the given executor. Response handlers and session
+    * continuation run on this executor; use a real (single-threaded) executor to test behaviour
+    * with sessions not running on the connection's event loop.
+    */
+   public static Session forTesting(EventExecutor executor, WriteAccess... accesses) {
       Scenario dummyScenario = new Scenario(new Sequence[0], new Sequence[] {
             new Sequence("dummy", 0, 1, 0, new Step[0]) {
                WriteAccess[] dummyAccesses = accesses;
@@ -59,7 +69,7 @@ public final class SessionFactory {
          public void reserveSessions() {
          }
       });
-      session.attach(ImmediateEventExecutor.INSTANCE, null, null, null, null);
+      session.attach(executor, null, null, null, null);
       session.reserve(dummyScenario);
       return session;
    }

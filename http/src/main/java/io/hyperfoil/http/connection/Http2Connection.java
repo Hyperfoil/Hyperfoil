@@ -369,13 +369,7 @@ class Http2Connection extends Http2EventAdapter implements HttpConnection {
                }
                if (endStream && !request.isCompleted()) {
                   // The response has no body: deliver an empty last body part.
-                  request.enter();
-                  try {
-                     handlers.handleBodyPart(request, Unpooled.EMPTY_BUFFER, 0, 0, true);
-                  } finally {
-                     request.exit();
-                  }
-                  request.session.proceed();
+                  request.onBodyPart(Unpooled.EMPTY_BUFFER, 0, 0, true);
                }
             }
          }
@@ -390,14 +384,7 @@ class Http2Connection extends Http2EventAdapter implements HttpConnection {
          int ack = super.onDataRead(ctx, streamId, data, padding, endOfStream);
          HttpRequest request = streams.get(streamId);
          if (request != null && !request.isCompleted()) {
-            HttpResponseHandlers handlers = request.handlers();
-            request.enter();
-            try {
-               handlers.handleBodyPart(request, data, data.readerIndex(), data.readableBytes(), endOfStream);
-            } finally {
-               request.exit();
-            }
-            request.session.proceed();
+            request.onBodyPart(data, data.readerIndex(), data.readableBytes(), endOfStream);
          }
          if (endOfStream) {
             endStream(streamId);
