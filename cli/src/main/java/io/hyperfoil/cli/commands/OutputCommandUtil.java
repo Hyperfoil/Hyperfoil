@@ -16,7 +16,7 @@ public class OutputCommandUtil {
       if (output == null || output.isBlank()) {
          throw new CommandException("Output destination must not be empty");
       }
-      boolean effectiveAssumeYes = assumeYes || !CliUtil.hasInteractiveTerminal();
+      boolean effectiveAssumeYes = assumeYes || !CliUtil.hasControllingTerminal();
       Path outputPath = Path.of(output);
       // Extension comes from the file name only, so dots in directory names don't count.
       // getFileName() is null for a root path (e.g. "/"), which has no file name to parse.
