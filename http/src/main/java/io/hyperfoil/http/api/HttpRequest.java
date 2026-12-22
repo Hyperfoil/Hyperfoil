@@ -38,7 +38,9 @@ import io.netty.util.concurrent.EventExecutor;
  * retained slice of the explicit [offset, offset + length) range: the bytes are shared with the
  * original buffer, but the slice owns its indices. The handler machinery and the processors read
  * and reset those indices on the session executor, while the connection's parse may keep
- * advancing the parent's indices after the dispatch.
+ * advancing the parent's indices after the dispatch. Raw data is copied into a buffer owned by
+ * the event, because the connection may keep consuming or rewriting the original buffer after
+ * the event is created.
  */
 public class HttpRequest extends Request {
    public static final Logger log = LogManager.getLogger(HttpRequest.class);
@@ -291,9 +293,54 @@ public class HttpRequest extends Request {
    }
 
    /**
+    * Delivers the raw response bytes to the handlers on the session's executor: inline when the
+    * caller (the connection's event loop) already runs on it, queued there otherwise.
+    */
+   public void onRawData(ByteBuf data, boolean isLastPart) {
+      // Capture the range on the connection's event loop: after this call the connection keeps using
+      // the buffer (e.g. the HTTP/2 decoder consumes the re-fired bytes and advances the readerIndex)
+      // and the handlers must observe the data as it was at parse time.
+      int offset = data.readerIndex();
+      int length = data.readableBytes();
+      EventExecutor executor = session.executor();
+      if (executor.inEventLoop()) {
+         rawData0(data, offset, length, isLastPart);
+      } else if (length == 0) {
+         EventLoops.runQueued(executor, new ResponseEvent(this).setRawData(Unpooled.EMPTY_BUFFER, 0, isLastPart));
+      } else {
+         // The buffer is not exclusively owned by the event: the connection releases it and further
+         // handlers may advance its indices or (for buffers wrapping reusable arrays) overwrite the
+         // bytes. Copy the range into a buffer owned by the event.
+         EventLoops.runQueued(executor,
+               new ResponseEvent(this).setRawData(data.copy(offset, length), length, isLastPart));
+      }
+   }
+
+   private void rawData0(ByteBuf data, int offset, int length, boolean isLastPart) {
+      assert session.executor().inEventLoop();
+      if (isCompleted()) {
+         // The request completed before this raw data arrived, e.g. it timed out. The code
+         // that completed the request also releases it; the event releases the buffer.
+         return;
+      }
+      int readerIndex = data.readerIndex();
+      enter();
+      try {
+         handlers().handleRawResponse(this, data, offset, length, isLastPart);
+      } finally {
+         exit();
+      }
+      if (data.readerIndex() != readerIndex) {
+         // TODO: maybe we could just reset the reader index?
+         throw new IllegalStateException("Handler has changed readerIndex on the buffer!");
+      }
+      session.proceed();
+   }
+
+   /**
     * Continues the session on its executor without invoking any handler. The connection calls
-    * this after it parsed a raw-data event, whether or not that event was delivered to handlers
-    * that run inline on the connection. The continuation runs inline when the connection's
+    * this after it parsed a raw-data event that no raw-bytes handler consumes, so the session
+    * still gets a chance to continue. The continuation runs inline when the connection's
     * event loop is the session's executor, and is queued on it otherwise. If the request is
     * already completed when the continuation runs (e.g. it timed out), the continuation is
     * ignored.
@@ -337,12 +384,16 @@ public class HttpRequest extends Request {
    /**
     * Created only on the queued path. The inline path does not create events. Batching
     * several events per dispatch and pooling the events is a future optimization for when
-    * the queued path becomes the default.
+    * the queued path becomes the default. In particular the continuations queued by
+    * onProceed() (one per raw chunk without raw handlers) could coalesce into one task per
+    * channelRead batch: session.proceed() already coalesces them into a single session
+    * continuation, so only the queued no-op tasks would be saved.
     */
    private static final class ResponseEvent implements EventLoops.Droppable {
       private static final int STATUS = 0;
       private static final int HEADER = 1;
       private static final int BODY = 2;
+      private static final int RAW = 3;
 
       final HttpRequest request;
       int type;
@@ -380,6 +431,14 @@ public class HttpRequest extends Request {
          return this;
       }
 
+      ResponseEvent setRawData(ByteBuf data, int length, boolean isLastPart) {
+         this.type = RAW;
+         this.data = data;
+         this.length = length;
+         this.isLastPart = isLastPart;
+         return this;
+      }
+
       @Override
       public void run() {
          try {
@@ -393,6 +452,10 @@ public class HttpRequest extends Request {
                case BODY:
                   // The slice owns the range and starts at 0.
                   request.bodyPart0(data, 0, length, isLastPart);
+                  break;
+               case RAW:
+                  // The copy owns the range and starts at 0.
+                  request.rawData0(data, 0, length, isLastPart);
                   break;
                default:
                   throw new IllegalStateException("Unknown event type " + type);
@@ -411,7 +474,7 @@ public class HttpRequest extends Request {
             // completed, e.g. when a finally block threw after session.stop().
             request.cancelIfStillRunning(t);
          } finally {
-            if (type == BODY) {
+            if (type == BODY || type == RAW) {
                data.release();
             }
          }
@@ -422,7 +485,7 @@ public class HttpRequest extends Request {
          // The status and header events hold nothing that must be released. The session
          // executor will never run this event; release the buffer it pinned instead of
          // leaking it. EventLoops logged the rejection.
-         if (type == BODY) {
+         if (type == BODY || type == RAW) {
             data.release();
          }
       }
