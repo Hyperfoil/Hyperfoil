@@ -461,14 +461,7 @@ public class Http1xResponseHandler extends BaseResponseHandler {
       if (request.isCompleted()) {
          log.trace("Request on connection {} has been already completed (error in handlers?), ignoring", connection);
       } else {
-         HttpResponseHandlers handlers = request.handlers();
-         request.enter();
-         try {
-            handlers.handleStatus(request, status, null); // TODO parse reason
-         } finally {
-            request.exit();
-         }
-         request.session.proceed();
+         request.onStatus(status, null); // TODO parse reason
       }
    }
 

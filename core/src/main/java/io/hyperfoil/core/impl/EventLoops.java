@@ -33,12 +33,45 @@ public final class EventLoops {
          try {
             executor.execute(() -> task.accept(arg));
          } catch (RejectedExecutionException e) {
-            if (!executor.isShuttingDown()) {
-               log.warn("Failed to schedule task on event loop {}", executor, e);
-            } else if (log.isTraceEnabled()) {
-               log.trace("Skipping task on the shutting down event loop {}", executor);
-            }
+            rejected(executor, e);
          }
       }
+   }
+
+   /**
+    * Queues the task on the executor's event loop. Unlike {@link #run}, this method does not
+    * run the task inline: the caller checks the calling thread itself, and creates the task
+    * only when it must be queued. The executor may reject the task, e.g. when it shuts down
+    * during benchmark teardown. A rejection is logged as a warning, or only at trace level
+    * during shutdown. Then {@link Droppable#onDrop} runs on the calling thread and releases
+    * what the task holds.
+    */
+   public static void runQueued(EventExecutor executor, Droppable task) {
+      try {
+         executor.execute(task);
+      } catch (RejectedExecutionException e) {
+         rejected(executor, e);
+         task.onDrop();
+      }
+   }
+
+   private static void rejected(EventExecutor executor, RejectedExecutionException e) {
+      if (!executor.isShuttingDown()) {
+         log.warn("Failed to schedule task on event loop {}", executor, e);
+      } else if (log.isTraceEnabled()) {
+         log.trace("Skipping task on the shutting down event loop {}", executor);
+      }
+   }
+
+   /**
+    * A task for {@link #runQueued}. It carries the data it needs to run later, so queuing it
+    * does not create a new lambda.
+    */
+   public interface Droppable extends Runnable {
+      /**
+       * Releases what the task holds. Runs on the thread that called {@link #runQueued},
+       * when the executor rejected the task and the task will never run.
+       */
+      void onDrop();
    }
 }
