@@ -512,14 +512,7 @@ public class Http1xResponseHandler extends BaseResponseHandler {
       HttpRequest request = connection.peekRequest(0);
       // When previous handlers throw an error the request is already completed
       if (request != null && !request.isCompleted()) {
-         HttpResponseHandlers handlers = request.handlers();
-         request.enter();
-         try {
-            handlers.handleBodyPart(request, buf, startOffset, length, isLastPart);
-         } finally {
-            request.exit();
-         }
-         request.onProceed();
+         request.onBodyPart(buf, startOffset, length, isLastPart);
       }
    }
 

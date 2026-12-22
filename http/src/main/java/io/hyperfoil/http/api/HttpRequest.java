@@ -18,6 +18,7 @@ import io.hyperfoil.core.impl.EventLoops;
 import io.hyperfoil.http.HttpRequestPool;
 import io.hyperfoil.http.statistics.HttpStats;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import io.netty.util.concurrent.EventExecutor;
 
 /**
@@ -28,6 +29,16 @@ import io.netty.util.concurrent.EventExecutor;
  * executor, queued on it otherwise. Sessions share the event loop with their connections, so
  * the inline path is the common case. The executor runs the queued events in order, so the
  * handlers see the events in the order the connection parsed them.
+ * <p>
+ * Byte buffers referenced by queued events are pinned when the event is created (on the
+ * connection's event loop) and released once the handler completes, or when the session executor
+ * rejects the event because it is already shut down (benchmark teardown); see
+ * {@link EventLoops.Droppable#onDrop}. The rejection does not propagate to the connection's
+ * event loop, so the cancellation loops there keep running. Body parts are delivered as a
+ * retained slice of the explicit [offset, offset + length) range: the bytes are shared with the
+ * original buffer, but the slice owns its indices. The handler machinery and the processors read
+ * and reset those indices on the session executor, while the connection's parse may keep
+ * advancing the parent's indices after the dispatch.
  */
 public class HttpRequest extends Request {
    public static final Logger log = LogManager.getLogger(HttpRequest.class);
@@ -237,12 +248,55 @@ public class HttpRequest extends Request {
    }
 
    /**
+    * Delivers a body part to the handlers on the session's executor: inline when the caller
+    * (the connection's event loop) already runs on it, queued there otherwise.
+    */
+   public void onBodyPart(ByteBuf data, int offset, int length, boolean isLastPart) {
+      EventExecutor executor = session.executor();
+      if (executor.inEventLoop()) {
+         bodyPart0(data, offset, length, isLastPart);
+      } else {
+         ResponseEvent event = new ResponseEvent(this);
+         if (length > 0) {
+            // A retained slice of the explicit [offset, offset + length) range: the bytes are
+            // shared with the original buffer (which the connection releases after the parse;
+            // the slice holds the reference until the handler completes) but the indices are
+            // the slice's own. The buffer's indices are not safe to share across the threads:
+            // the connection's parse may advance them after this dispatch, while the handler
+            // machinery and the processors read and reset the readerIndex on the session
+            // executor.
+            event.setBodyPart(data.retainedSlice(offset, length), length, isLastPart);
+         } else {
+            // no bytes to deliver: pass the shared empty buffer instead of touching its refcount
+            event.setBodyPart(Unpooled.EMPTY_BUFFER, 0, isLastPart);
+         }
+         EventLoops.runQueued(executor, event);
+      }
+   }
+
+   private void bodyPart0(ByteBuf data, int offset, int length, boolean isLastPart) {
+      assert session.executor().inEventLoop();
+      if (isCompleted()) {
+         // The request completed before this body part arrived, e.g. it timed out. The code
+         // that completed the request also releases it; the event releases the buffer.
+         return;
+      }
+      enter();
+      try {
+         handlers().handleBodyPart(this, data, offset, length, isLastPart);
+      } finally {
+         exit();
+      }
+      session.proceed();
+   }
+
+   /**
     * Continues the session on its executor without invoking any handler. The connection calls
-    * this after it parsed a raw-data or HTTP/1.x body-part event, whether or not that event
-    * was delivered to handlers that run inline on the connection. The continuation runs
-    * inline when the connection's event loop is the session's executor, and is queued on it
-    * otherwise. If the request is already completed when the continuation runs (e.g. it
-    * timed out), the continuation is ignored.
+    * this after it parsed a raw-data event, whether or not that event was delivered to handlers
+    * that run inline on the connection. The continuation runs inline when the connection's
+    * event loop is the session's executor, and is queued on it otherwise. If the request is
+    * already completed when the continuation runs (e.g. it timed out), the continuation is
+    * ignored.
     */
    public void onProceed() {
       EventLoops.run(session.executor(), this, PROCEED_FN);
@@ -288,6 +342,7 @@ public class HttpRequest extends Request {
    private static final class ResponseEvent implements EventLoops.Droppable {
       private static final int STATUS = 0;
       private static final int HEADER = 1;
+      private static final int BODY = 2;
 
       final HttpRequest request;
       int type;
@@ -295,6 +350,9 @@ public class HttpRequest extends Request {
       String reason;
       CharSequence header;
       CharSequence value;
+      ByteBuf data;
+      int length;
+      boolean isLastPart;
 
       ResponseEvent(HttpRequest request) {
          this.request = request;
@@ -314,6 +372,14 @@ public class HttpRequest extends Request {
          return this;
       }
 
+      ResponseEvent setBodyPart(ByteBuf data, int length, boolean isLastPart) {
+         this.type = BODY;
+         this.data = data;
+         this.length = length;
+         this.isLastPart = isLastPart;
+         return this;
+      }
+
       @Override
       public void run() {
          try {
@@ -323,6 +389,10 @@ public class HttpRequest extends Request {
                   break;
                case HEADER:
                   request.header0(header, value);
+                  break;
+               case BODY:
+                  // The slice owns the range and starts at 0.
+                  request.bodyPart0(data, 0, length, isLastPart);
                   break;
                default:
                   throw new IllegalStateException("Unknown event type " + type);
@@ -340,12 +410,21 @@ public class HttpRequest extends Request {
             // in flight, and cancels the request. It does nothing if the request is already
             // completed, e.g. when a finally block threw after session.stop().
             request.cancelIfStillRunning(t);
+         } finally {
+            if (type == BODY) {
+               data.release();
+            }
          }
       }
 
       @Override
       public void onDrop() {
-         // The status and header events hold nothing that must be released.
+         // The status and header events hold nothing that must be released. The session
+         // executor will never run this event; release the buffer it pinned instead of
+         // leaking it. EventLoops logged the rejection.
+         if (type == BODY) {
+            data.release();
+         }
       }
 
       @Override

@@ -1,6 +1,9 @@
 package io.hyperfoil.http.connection;
 
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -22,6 +25,7 @@ import io.hyperfoil.http.config.Http;
 import io.hyperfoil.http.config.HttpBuilder;
 import io.hyperfoil.http.config.Protocol;
 import io.hyperfoil.http.steps.HttpResponseHandlersImpl;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.EventLoop;
 import io.netty.channel.EventLoopGroup;
 
@@ -38,10 +42,14 @@ import io.netty.channel.EventLoopGroup;
  * {@code catch} block must release the request itself.
  */
 public class DeferredCompletionOrderingTest {
+   private EventLoopGroup sessionGroup;
    private EventLoopGroup connectionGroup;
 
    @AfterEach
    public void shutdown() {
+      if (sessionGroup != null) {
+         sessionGroup.shutdownGracefully(0, 1, TimeUnit.SECONDS);
+      }
       if (connectionGroup != null) {
          connectionGroup.shutdownGracefully(0, 1, TimeUnit.SECONDS);
       }
@@ -145,5 +153,50 @@ public class DeferredCompletionOrderingTest {
       Assertions.assertEquals(1, ownCount,
             "The request must be in the pool exactly once: the completion catch's release must "
                   + "not duplicate the reset's release");
+   }
+
+   @Test
+   public void testInFlightBodyEventCancelsRequestWhenHandlerThrowsSessionStop() throws Exception {
+      // A raw SessionStopException thrown by a body handler while the request is still in
+      // flight - no session.stop() ran, so neither the reset's in-flight cancellation nor
+      // closeIfInFlight is coming: the deferred event catch must cancel the request through the
+      // regular cancellation path, as the inline path would through exceptionCaught.
+      sessionGroup = EventLoopFactory.INSTANCE.create(1);
+      EventLoop sessionExecutor = sessionGroup.next();
+      Session session = SessionFactory.forTesting(sessionExecutor);
+      HttpRunData.initForTesting(session);
+      HttpRequest request = HttpRequestPool.get(session).acquire();
+      request.method = HttpMethod.GET;
+      request.path = "/";
+      request.start(new SequenceInstance(), new Statistics(System.currentTimeMillis()));
+      request.handlers = HttpResponseHandlersImpl.Builder.forTesting()
+            .body(fragmented -> (sess, data, offset, length, isLastPart) -> {
+               throw SessionStopException.INSTANCE;
+            }).build();
+
+      // produced from the calling (connection) thread: a deferred body event
+      request.onBodyPart(Unpooled.EMPTY_BUFFER, 0, 0, true);
+
+      CountDownLatch eventDone = new CountDownLatch(1);
+      AtomicBoolean requestIdle = new AtomicBoolean();
+      AtomicInteger ownReleaseCount = new AtomicInteger();
+      sessionExecutor.execute(() -> {
+         requestIdle.set(request.status() == Request.Status.IDLE);
+         int ownCount = 0;
+         HttpRequest acquired;
+         while ((acquired = HttpRequestPool.get(session).acquire()) != null) {
+            if (acquired == request) {
+               ownCount++;
+            }
+         }
+         ownReleaseCount.set(ownCount);
+         eventDone.countDown();
+      });
+      Assertions.assertTrue(eventDone.await(5, TimeUnit.SECONDS), "The body event did not run");
+      Assertions.assertTrue(requestIdle.get(),
+            "An in-flight request whose handler throws a raw SessionStopException must be "
+                  + "cancelled and released by the deferred event catch");
+      Assertions.assertEquals(1, ownReleaseCount.get(),
+            "The request must be in the pool exactly once");
    }
 }
