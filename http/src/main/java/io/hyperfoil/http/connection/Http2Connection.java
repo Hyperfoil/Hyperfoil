@@ -346,25 +346,38 @@ class Http2Connection extends Http2EventAdapter implements HttpConnection {
             short weight, boolean exclusive, int padding, boolean endStream) {
          HttpRequest request = streams.get(streamId);
          if (request != null && !request.isCompleted()) {
+            // Read before the status dispatch: a status handler can cancel the request, and
+            // setCompleted() nulls handlers(). requiresHandlingHeaders only reads the handler
+            // configuration, so reading it earlier does not change the answer.
             HttpResponseHandlers handlers = request.handlers();
-            int code = -1;
-            try {
-               code = Integer.parseInt(headers.status().toString());
-            } catch (NumberFormatException ignore) {
-            }
-            request.enter();
-            try {
-               handlers.handleStatus(request, code, "");
-               for (Map.Entry<CharSequence, CharSequence> header : headers) {
-                  handlers.handleHeader(request, header.getKey(), header.getValue());
+            // The session's executor can complete the request (nulling the handlers) between
+            // the isCompleted check above and this read.
+            if (handlers != null) {
+               int code = -1;
+               try {
+                  code = Integer.parseInt(headers.status().toString());
+               } catch (NumberFormatException ignore) {
                }
-               if (endStream) {
-                  handlers.handleBodyPart(request, Unpooled.EMPTY_BUFFER, 0, 0, true);
+               request.onStatus(code, "");
+               if (!request.isCompleted() && handlers.requiresHandlingHeaders(request)) {
+                  for (Map.Entry<CharSequence, CharSequence> header : headers) {
+                     request.onHeader(header.getKey(), header.getValue());
+                     if (request.isCompleted()) {
+                        break;
+                     }
+                  }
                }
-            } finally {
-               request.exit();
+               if (endStream && !request.isCompleted()) {
+                  // The response has no body: deliver an empty last body part.
+                  request.enter();
+                  try {
+                     handlers.handleBodyPart(request, Unpooled.EMPTY_BUFFER, 0, 0, true);
+                  } finally {
+                     request.exit();
+                  }
+                  request.session.proceed();
+               }
             }
-            request.session.proceed();
          }
          if (endStream) {
             endStream(streamId);
