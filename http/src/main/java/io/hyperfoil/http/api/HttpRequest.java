@@ -23,11 +23,11 @@ import io.netty.util.concurrent.EventExecutor;
 /**
  * A single HTTP request with its response handlers.
  * <p>
- * The connection parses the response and calls {@link #onStatus}. The handlers run on the
- * session's executor: inline when the caller is already on that executor, queued on it
- * otherwise. Sessions share the event loop with their connections, so the inline path is
- * the common case. The executor runs the queued events in order, so the handlers see the
- * events in the order the connection parsed them.
+ * The connection parses the response and calls the dispatch methods, such as {@link #onStatus}.
+ * The handlers run on the session's executor: inline when the caller is already on that
+ * executor, queued on it otherwise. Sessions share the event loop with their connections, so
+ * the inline path is the common case. The executor runs the queued events in order, so the
+ * handlers see the events in the order the connection parsed them.
  */
 public class HttpRequest extends Request {
    public static final Logger log = LogManager.getLogger(HttpRequest.class);
@@ -208,12 +208,41 @@ public class HttpRequest extends Request {
    }
 
    /**
+    * Delivers a response header to the handlers on the session's executor: inline when the
+    * caller (the connection's event loop) already runs on it, queued there otherwise.
+    */
+   public void onHeader(CharSequence header, CharSequence value) {
+      EventExecutor executor = session.executor();
+      if (executor.inEventLoop()) {
+         header0(header, value);
+      } else {
+         EventLoops.runQueued(executor, new ResponseEvent(this).setHeader(header, value));
+      }
+   }
+
+   private void header0(CharSequence header, CharSequence value) {
+      assert session.executor().inEventLoop();
+      if (isCompleted()) {
+         // The request completed before this header arrived, e.g. it timed out. The code
+         // that completed the request also releases it.
+         return;
+      }
+      enter();
+      try {
+         handlers().handleHeader(this, header, value);
+      } finally {
+         exit();
+      }
+      session.proceed();
+   }
+
+   /**
     * Continues the session on its executor without invoking any handler. The connection calls
-    * this after it parsed a response event (raw data, a header, a body part), whether or not
-    * that event was delivered to the handlers. The continuation runs inline when the
-    * connection's event loop is the session's executor, and is queued on it otherwise. If the
-    * request is already completed when the continuation runs (e.g. it timed out), the
-    * continuation is ignored.
+    * this after it parsed a raw-data or HTTP/1.x body-part event, whether or not that event
+    * was delivered to handlers that run inline on the connection. The continuation runs
+    * inline when the connection's event loop is the session's executor, and is queued on it
+    * otherwise. If the request is already completed when the continuation runs (e.g. it
+    * timed out), the continuation is ignored.
     */
    public void onProceed() {
       EventLoops.run(session.executor(), this, PROCEED_FN);
@@ -252,15 +281,20 @@ public class HttpRequest extends Request {
    }
 
    /**
-    * Created only on the queued path. The inline path does not create events.
+    * Created only on the queued path. The inline path does not create events. Batching
+    * several events per dispatch and pooling the events is a future optimization for when
+    * the queued path becomes the default.
     */
    private static final class ResponseEvent implements EventLoops.Droppable {
       private static final int STATUS = 0;
+      private static final int HEADER = 1;
 
       final HttpRequest request;
       int type;
       int status;
       String reason;
+      CharSequence header;
+      CharSequence value;
 
       ResponseEvent(HttpRequest request) {
          this.request = request;
@@ -273,12 +307,22 @@ public class HttpRequest extends Request {
          return this;
       }
 
+      ResponseEvent setHeader(CharSequence header, CharSequence value) {
+         this.type = HEADER;
+         this.header = header;
+         this.value = value;
+         return this;
+      }
+
       @Override
       public void run() {
          try {
             switch (type) {
                case STATUS:
                   request.status0(status, reason);
+                  break;
+               case HEADER:
+                  request.header0(header, value);
                   break;
                default:
                   throw new IllegalStateException("Unknown event type " + type);
@@ -301,7 +345,7 @@ public class HttpRequest extends Request {
 
       @Override
       public void onDrop() {
-         // The status event holds nothing that must be released.
+         // The status and header events hold nothing that must be released.
       }
 
       @Override
