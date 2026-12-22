@@ -20,7 +20,6 @@ public class Kill extends BaseRunIdCommand {
       Client.RunRef runRef = getRunRef(invocation);
       io.hyperfoil.controller.model.Run run = runRef.get();
       if (!assumeYes) {
-         invocation.print("Kill run " + run.id + ", benchmark " + run.benchmark);
          int terminated = 0, finished = 0, running = 0;
          for (Phase phase : run.phases) {
             if ("TERMINATED".equals(phase.status)) {
@@ -31,9 +30,9 @@ public class Kill extends BaseRunIdCommand {
                running++;
             }
          }
-         invocation
-               .print("(phases: " + running + " running, " + finished + " finished, " + terminated + " terminated) [y/N]: ");
-         if (!readYes(invocation)) {
+         if (!confirm(invocation, "Kill run " + run.id + ", benchmark " + run.benchmark
+               + " (phases: " + running + " running, " + finished + " finished, " + terminated
+               + " terminated) [y/N]: ")) {
             invocation.println("Kill cancelled.");
             return CommandResult.SUCCESS;
          }

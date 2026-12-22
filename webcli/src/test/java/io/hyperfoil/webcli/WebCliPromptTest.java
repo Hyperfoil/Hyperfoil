@@ -154,6 +154,49 @@ public class WebCliPromptTest {
       assertFalse(PromptCommand.yes, "session expiry must not confirm the prompt");
    }
 
+   @Test
+   public void reconnectAfterDisconnectContinuesTheSession() throws Exception {
+      WebCLI webCli = webCliWithPromptCommand();
+      webCli.handle(socket);
+      Handler<String> onText = capturedTextHandler(socket);
+
+      onText.handle("prompt-me\n");
+      awaitUntil("the question on the browser", () -> sentToBrowser("Please answer"));
+      onText.handle("y\n");
+
+      assertTrue(PromptCommand.answered.await(TIMEOUT_MS, TimeUnit.MILLISECONDS),
+            "the first command must finish after the browser answered; frames so far: " + frames);
+      // The outcome is flushed on a timer: it must reach the socket that is about to be
+      // dropped, or it would flush to the reconnected one instead.
+      awaitUntil("the first command's outcome on the browser", () -> sentToBrowser("confirmed"));
+
+      // The browser drops the socket and reconnects with a new one under the same session id.
+      capturedCloseHandler().handle(null);
+      List<String> reconnectedFrames = new CopyOnWriteArrayList<>();
+      ServerWebSocket reconnected = mockSocket(reconnectedFrames);
+      webCli.handle(reconnected);
+      Handler<String> onReconnectedText = capturedTextHandler(reconnected);
+
+      PromptCommand.answered = new CountDownLatch(1);
+      onReconnectedText.handle("prompt-me\n");
+      awaitUntil("the question on the reconnected socket",
+            () -> String.join("", reconnectedFrames).contains("Please answer"), reconnectedFrames);
+      onReconnectedText.handle("y\n");
+
+      assertTrue(PromptCommand.answered.await(TIMEOUT_MS, TimeUnit.MILLISECONDS),
+            "the session must still run commands after the reconnect");
+      awaitUntil("the second command's outcome on the reconnected socket",
+            () -> String.join("", reconnectedFrames).contains("confirmed"), reconnectedFrames);
+      // The dropped socket keeps only the first run's output: the second run must have
+      // gone to the reconnected socket.
+      String droppedOutput = String.join("", frames);
+      int confirmed = droppedOutput.indexOf("confirmed");
+      assertTrue(confirmed >= 0 && confirmed == droppedOutput.lastIndexOf("confirmed"),
+            "the dropped socket must not receive output after the reconnect; frames so far: " + frames);
+      assertTrue(String.join("", reconnectedFrames).contains("confirmed"),
+            "the reconnected socket must receive the second run's output");
+   }
+
    private boolean sentToBrowser(String text) {
       // WebsocketOutputStream batches writes, so the text may span several frames.
       return String.join("", frames).contains(text);
@@ -170,6 +213,11 @@ public class WebCliPromptTest {
    }
 
    private void awaitUntil(String what, BooleanSupplier condition) throws InterruptedException {
+      awaitUntil(what, condition, frames);
+   }
+
+   private void awaitUntil(String what, BooleanSupplier condition, List<String> framesSoFar)
+         throws InterruptedException {
       CountDownLatch satisfied = new CountDownLatch(1);
       long timerId = vertx.setPeriodic(20, id -> {
          if (condition.getAsBoolean()) {
@@ -179,7 +227,7 @@ public class WebCliPromptTest {
       try {
          if (!satisfied.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
             throw new AssertionError("Timed out after " + TIMEOUT_MS + "ms waiting for " + what
-                  + "; frames so far: " + frames);
+                  + "; frames so far: " + framesSoFar);
          }
       } finally {
          vertx.cancelTimer(timerId);
@@ -220,8 +268,8 @@ public class WebCliPromptTest {
    }
 
    /**
-    * Prints a confirmation question and reads the answer, like Export, Report, Inspect
-    * and Kill do, and prints the outcome so the test can see it on the websocket.
+    * Asks a confirmation question like Export, Report, Inspect and Kill do, and prints the
+    * outcome so the tests can see it on the websocket.
     */
    @CommandDefinition(name = "prompt-me", description = "Prints a question and reads the answer.")
    public static class PromptCommand extends ServerCommand {
@@ -230,9 +278,8 @@ public class WebCliPromptTest {
 
       @Override
       public CommandResult execute(HyperfoilCommandInvocation invocation) throws InterruptedException {
-         invocation.print("Please answer [y/N]: ");
          try {
-            yes = readYes(invocation);
+            yes = confirm(invocation, "Please answer [y/N]: ");
             invocation.println("prompt-me " + (yes ? "confirmed" : "declined"));
             return CommandResult.SUCCESS;
          } finally {

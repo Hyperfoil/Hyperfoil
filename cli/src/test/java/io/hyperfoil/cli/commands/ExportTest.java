@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -15,6 +16,8 @@ import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.List;
 
 import org.aesh.command.CommandResult;
 import org.aesh.command.shell.Shell;
@@ -81,22 +84,131 @@ public class ExportTest {
    }
 
    @Test
-   public void promptingWithoutATerminalAssumesYesAndOverwrites(@TempDir Path dir) throws Exception {
-      // Non-interactive run (e.g. CI, no TTY) where the destination file already exists.
-      // Nobody can answer an overwrite prompt there, so readYes() must assume yes instead
-      // of crashing (NullPointerException) or silently keeping the old file (exit 0, stale data).
+   public void overwritesWithoutQuestionWhenNobodyCanAnswer(@TempDir Path dir) throws Exception {
+      // Headless run (CI, containers, piped input): nobody can answer the
+      // overwrite question, so it is not even printed and the file is overwritten.
       Path existing = dir.resolve("testrun.json");
       Files.write(existing, new byte[] { 9 });
 
       Export export = newExport(existing.toString(), false);
       Client.RunRef runRef = mockRunRef();
       HyperfoilCliContext ctx = mockConnectedContext(runRef);
-      HyperfoilCommandInvocation invocation = mockInvocation(ctx, mock(Shell.class));
+      // Stated explicitly instead of relying on the mock default: nobody can answer.
+      when(ctx.canPromptUser()).thenReturn(false);
+      List<String> printed = new ArrayList<>();
+      Shell shell = mock(Shell.class);
+      HyperfoilCommandInvocation invocation = mockInvocation(ctx, shell, printed);
 
       CommandResult result = export.execute(invocation);
 
       assertEquals(CommandResult.SUCCESS, result);
+      verify(shell, never()).readLine();
+      assertTrue(printed.stream().noneMatch(s -> s.contains("override?")),
+            "the overwrite question must not be printed when nobody can answer");
       assertArrayEquals(new byte[] { 1, 2, 3 }, Files.readAllBytes(existing), "Existing file must be overwritten");
+   }
+
+   @Test
+   public void answeringNoKeepsTheExistingFile(@TempDir Path dir) throws Exception {
+      // A promptable session (mocked shell): the overwrite question must be asked and
+      // honoured. The real web console prompts its browser user whatever terminal the
+      // controller JVM has.
+      Path existing = dir.resolve("testrun.json");
+      Files.write(existing, new byte[] { 9 });
+
+      Export export = newExport(existing.toString(), false);
+      Client.RunRef runRef = mockRunRef();
+      HyperfoilCliContext ctx = mockConnectedContext(runRef);
+      when(ctx.canPromptUser()).thenReturn(true);
+      List<String> printed = new ArrayList<>();
+      Shell shell = mock(Shell.class);
+      when(shell.readLine()).thenReturn("n");
+      HyperfoilCommandInvocation invocation = mockInvocation(ctx, shell, printed);
+
+      CommandResult result = export.execute(invocation);
+
+      assertEquals(CommandResult.SUCCESS, result);
+      assertTrue(printed.stream().anyMatch(s -> s.contains("already exists, override?")),
+            "the overwrite question must be printed when the user can answer");
+      assertTrue(printed.stream().anyMatch(s -> s.contains("Export cancelled.")),
+            "answering 'n' must report the cancellation");
+      assertArrayEquals(new byte[] { 9 }, Files.readAllBytes(existing), "Answering 'n' must keep the existing file");
+      verify(shell).readLine();
+      // Declining must happen before the statistics are fetched from the controller.
+      verify(runRef, never()).statsAll(anyString());
+   }
+
+   @Test
+   public void assumeYesSkipsThePromptWhenTheUserCanAnswer(@TempDir Path dir) throws Exception {
+      // -y with a user who could answer: the question is skipped, the flag decides.
+      Path existing = dir.resolve("testrun.json");
+      Files.write(existing, new byte[] { 9 });
+
+      Export export = newExport(existing.toString(), true);
+      Client.RunRef runRef = mockRunRef();
+      HyperfoilCliContext ctx = mockConnectedContext(runRef);
+      when(ctx.canPromptUser()).thenReturn(true);
+      List<String> printed = new ArrayList<>();
+      Shell shell = mock(Shell.class);
+      HyperfoilCommandInvocation invocation = mockInvocation(ctx, shell, printed);
+
+      CommandResult result = export.execute(invocation);
+
+      assertEquals(CommandResult.SUCCESS, result);
+      verify(shell, never()).readLine();
+      assertTrue(printed.stream().noneMatch(s -> s.contains("override?")),
+            "-y must not print the overwrite question");
+      assertArrayEquals(new byte[] { 1, 2, 3 }, Files.readAllBytes(existing), "-y must overwrite without asking");
+   }
+
+   @Test
+   public void answeringYesOverwritesTheFile(@TempDir Path dir) throws Exception {
+      Path existing = dir.resolve("testrun.json");
+      Files.write(existing, new byte[] { 9 });
+
+      Export export = newExport(existing.toString(), false);
+      Client.RunRef runRef = mockRunRef();
+      HyperfoilCliContext ctx = mockConnectedContext(runRef);
+      when(ctx.canPromptUser()).thenReturn(true);
+      List<String> printed = new ArrayList<>();
+      Shell shell = mock(Shell.class);
+      when(shell.readLine()).thenReturn("y");
+      HyperfoilCommandInvocation invocation = mockInvocation(ctx, shell, printed);
+
+      CommandResult result = export.execute(invocation);
+
+      assertEquals(CommandResult.SUCCESS, result);
+      assertTrue(printed.stream().anyMatch(s -> s.contains("already exists, override?")),
+            "the overwrite question must be printed when the user can answer");
+      assertArrayEquals(new byte[] { 1, 2, 3 }, Files.readAllBytes(existing), "Answering 'y' must overwrite the file");
+      verify(shell).readLine();
+   }
+
+   @Test
+   public void eofOnThePromptCancelsTheExport(@TempDir Path dir) throws Exception {
+      // The stream feeding the prompt can end while the question is pending, e.g. when the
+      // browser websocket closes: readLine() returns null and the export must be cancelled
+      // as "no", not crash with a NullPointerException.
+      Path existing = dir.resolve("testrun.json");
+      Files.write(existing, new byte[] { 9 });
+
+      Export export = newExport(existing.toString(), false);
+      Client.RunRef runRef = mockRunRef();
+      HyperfoilCliContext ctx = mockConnectedContext(runRef);
+      when(ctx.canPromptUser()).thenReturn(true);
+      List<String> printed = new ArrayList<>();
+      Shell shell = mock(Shell.class);
+      when(shell.readLine()).thenReturn(null);
+      HyperfoilCommandInvocation invocation = mockInvocation(ctx, shell, printed);
+
+      CommandResult result = export.execute(invocation);
+
+      assertEquals(CommandResult.SUCCESS, result);
+      assertTrue(printed.stream().anyMatch(s -> s.contains("already exists, override?")),
+            "the overwrite question must be printed when the user can answer");
+      assertArrayEquals(new byte[] { 9 }, Files.readAllBytes(existing), "EOF must keep the existing file");
+      verify(shell).readLine();
+      verify(runRef, never()).statsAll(anyString());
    }
 
    @Test
@@ -128,9 +240,22 @@ public class ExportTest {
    }
 
    private HyperfoilCommandInvocation mockInvocation(HyperfoilCliContext ctx, Shell shell) {
+      return mockInvocation(ctx, shell, new ArrayList<>());
+   }
+
+   private HyperfoilCommandInvocation mockInvocation(HyperfoilCliContext ctx, Shell shell, List<String> printed) {
       HyperfoilCommandInvocation invocation = mock(HyperfoilCommandInvocation.class);
       when(invocation.context()).thenReturn(ctx);
       when(invocation.getShell()).thenReturn(shell);
+      // Both print and println are captured: the question must not slip through either.
+      doAnswer(inv -> {
+         printed.add(inv.getArgument(0));
+         return null;
+      }).when(invocation).print(anyString());
+      doAnswer(inv -> {
+         printed.add(inv.getArgument(0));
+         return null;
+      }).when(invocation).println(anyString());
       return invocation;
    }
 
