@@ -19,6 +19,9 @@ public interface HttpResponseHandlers extends ResponseHandlers<HttpRequest> {
    /**
     * @return {@code true} if the handlers process raw (unparsed) response bytes; when this returns
     *         {@code false} the raw response data does not have to be delivered to the handlers.
+    *         The connection's event loop calls this while the session's executor owns the request,
+    *         so the implementation must only read the handler configuration, never the request or
+    *         session state.
     */
    default boolean requiresHandlingRawResponse(HttpRequest request) {
       return true;
