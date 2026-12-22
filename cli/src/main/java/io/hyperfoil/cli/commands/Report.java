@@ -74,16 +74,12 @@ public class Report extends BaseRunIdCommand {
       if (assumeYes) {
          return true;
       }
-      invocation.print("File " + destination + " already exists, overwrite? [y/N]: ");
-      boolean overwrite = false;
       try {
-         if (readYes(invocation)) {
-            overwrite = true;
-         }
+         return confirm(invocation, "File " + destination + " already exists, overwrite? [y/N]: ");
       } catch (InterruptedException e) {
-         // ignore
+         Thread.currentThread().interrupt();
+         return false;
       }
-      return overwrite;
    }
 
 }

@@ -35,8 +35,7 @@ public class Export extends BaseExportCommand {
          destinationFile = destination + File.separator + defaultFilename;
       }
       if (Files.exists(Paths.get(destinationFile)) && !assumeYes) {
-         invocation.print("File " + destinationFile + " already exists, override? [y/N]: ");
-         if (!readYes(invocation)) {
+         if (!confirm(invocation, "File " + destinationFile + " already exists, override? [y/N]: ")) {
             invocation.println("Export cancelled.");
             return CommandResult.SUCCESS;
          }

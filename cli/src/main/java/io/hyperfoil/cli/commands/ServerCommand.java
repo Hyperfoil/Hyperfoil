@@ -290,11 +290,18 @@ public abstract class ServerCommand implements Command<HyperfoilCommandInvocatio
             }));
    }
 
-   protected boolean readYes(HyperfoilCommandInvocation invocation) throws InterruptedException {
+   /**
+    * Prints a confirmation question and reads the answer. When nobody can answer
+    * (CI, containers, piped input) the question is not printed and yes is
+    * assumed; a closed input (EOF) counts as "no". Callers must not print the
+    * question themselves.
+    */
+   protected boolean confirm(HyperfoilCommandInvocation invocation, String prompt) throws InterruptedException {
       // Nobody can answer (CI, containers, piped input): assume yes.
       if (!invocation.context().canPromptUser()) {
          return true;
       }
+      invocation.print(prompt);
       String line = invocation.getShell().readLine();
       // No input available (stdin closed/EOF): treat as "no" instead of crashing.
       if (line == null) {

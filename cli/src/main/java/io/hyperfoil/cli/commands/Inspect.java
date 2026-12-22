@@ -36,8 +36,7 @@ public class Inspect extends ParamsCommand {
       if (structure.params != null && !structure.params.isEmpty()) {
          invocation.println("Benchmark template '" + benchmarkRef.name() + "' has these parameters and default values:\n");
          printTemplateParams(invocation, structure.params);
-         invocation.print("Do you want to display structure with a resolved template? [y/N]: ");
-         if (readYes(invocation)) {
+         if (confirm(invocation, "Do you want to display structure with a resolved template? [y/N]: ")) {
             Map<String, String> currentParams = getParams(invocation);
             List<String> missingParams = getMissingParams(structure.params, currentParams);
             if (!readParams(invocation, missingParams, currentParams)) {
