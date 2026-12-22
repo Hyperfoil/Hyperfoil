@@ -56,14 +56,14 @@ public abstract class BaseResponseHandler extends ChannelInboundHandlerAdapter {
             } finally {
                request.exit();
             }
-            request.session.proceed();
+            request.onProceed();
             if (data.readerIndex() != readerIndex) {
                // TODO: maybe we could just reset the reader index?
                throw new IllegalStateException("Handler has changed readerIndex on the buffer!");
             }
          } else {
             // no raw-bytes handlers to invoke but the session still gets a chance to continue
-            request.session.proceed();
+            request.onProceed();
          }
       }
    }

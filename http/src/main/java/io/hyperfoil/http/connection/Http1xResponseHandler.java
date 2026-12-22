@@ -481,7 +481,7 @@ public class Http1xResponseHandler extends BaseResponseHandler {
          if (handlers.requiresHandlingHeaders(request)) {
             handleHeader(buf, startOfName, endOfName, startOfValue, endOfValue, request, handlers);
          }
-         request.session.proceed();
+         request.onProceed();
       }
    }
 
@@ -523,7 +523,7 @@ public class Http1xResponseHandler extends BaseResponseHandler {
          } finally {
             request.exit();
          }
-         request.session.proceed();
+         request.onProceed();
       }
    }
 

@@ -2,6 +2,7 @@ package io.hyperfoil.http.api;
 
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -30,6 +31,8 @@ import io.netty.util.concurrent.EventExecutor;
  */
 public class HttpRequest extends Request {
    public static final Logger log = LogManager.getLogger(HttpRequest.class);
+   // EventLoops.run passes the request at invocation time, so one constant serves all requests.
+   private static final Consumer<HttpRequest> PROCEED_FN = HttpRequest::proceed0;
 
    public HttpResponseHandlers handlers;
    public HttpMethod method;
@@ -200,6 +203,27 @@ public class HttpRequest extends Request {
          handlers().handleStatus(this, status, reason);
       } finally {
          exit();
+      }
+      session.proceed();
+   }
+
+   /**
+    * Continues the session on its executor without invoking any handler. The connection calls
+    * this after it parsed a response event (raw data, a header, a body part), whether or not
+    * that event was delivered to the handlers. The continuation runs inline when the
+    * connection's event loop is the session's executor, and is queued on it otherwise. If the
+    * request is already completed when the continuation runs (e.g. it timed out), the
+    * continuation is ignored.
+    */
+   public void onProceed() {
+      EventLoops.run(session.executor(), this, PROCEED_FN);
+   }
+
+   private void proceed0() {
+      if (isCompleted()) {
+         // The request is completed (e.g. it timed out). The code that completed the request
+         // also releases it, and the continuation it would schedule is obsolete.
+         return;
       }
       session.proceed();
    }
