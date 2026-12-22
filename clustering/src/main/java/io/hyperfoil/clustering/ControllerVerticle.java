@@ -100,7 +100,14 @@ public class ControllerVerticle extends AbstractVerticle {
    @Override
    public void init(Vertx vertx, Context context) {
       super.init(vertx, context);
-      messenger = new EventBusMessenger(vertx);
+      messenger = createMessenger();
+   }
+
+   /**
+    * The messenger this verticle talks to the agents over.
+    */
+   Messenger createMessenger() {
+      return new EventBusMessenger(vertx);
    }
 
    @Override

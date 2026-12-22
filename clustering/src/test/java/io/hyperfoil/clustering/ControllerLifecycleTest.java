@@ -8,8 +8,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -25,11 +27,19 @@ import org.junit.jupiter.api.io.TempDir;
 import io.hyperfoil.api.BenchmarkExecutionException;
 import io.hyperfoil.api.config.Agent;
 import io.hyperfoil.api.config.Benchmark;
+import io.hyperfoil.api.config.BenchmarkBuilder;
 import io.hyperfoil.api.deployment.DeployedAgent;
 import io.hyperfoil.api.deployment.Deployer;
 import io.hyperfoil.clustering.messages.AgentHello;
+import io.hyperfoil.clustering.messages.ConnectionStatsMessage;
+import io.hyperfoil.clustering.messages.ErrorMessage;
+import io.hyperfoil.clustering.messenger.EventBusMessenger;
+import io.hyperfoil.clustering.messenger.IncomingMessage;
+import io.hyperfoil.clustering.messenger.Messenger;
 import io.hyperfoil.clustering.messenger.RemoteFailureException;
+import io.hyperfoil.clustering.messenger.Subscription;
 import io.hyperfoil.controller.StatisticsStore;
+import io.hyperfoil.core.builders.StepCatalog;
 import io.hyperfoil.internal.Properties;
 import io.vertx.core.AsyncResult;
 import io.vertx.core.Context;
@@ -393,6 +403,165 @@ public class ControllerLifecycleTest {
       assertEquals("Agent unexpectedly left the cluster.", run.errors.get(0).error.getMessage());
    }
 
+   /**
+    * A real agent and the real controller run a whole benchmark against each other: registration,
+    * initialization, readiness, the phase lifecycle, the statistics exchange and the shutdown are
+    * all request-reply. The recording messenger fails the test when any controller branch forgets
+    * the reply - even for a message the run does not wait behind, like the ready notice or the
+    * stats-complete notice: the agent would abort the run within the reply timeout, and the run
+    * would record an error instead of finishing.
+    */
+   @Test
+   public void shouldFinishARealAgentRunWithoutErrors(@TempDir Path dir) throws Exception {
+      JsonObject config = new JsonObject()
+            .put(Properties.CONTROLLER_HOST, "127.0.0.1")
+            .put(Properties.CONTROLLER_PORT, 0);
+      vertx.deployVerticle(controller, new DeploymentOptions().setConfig(config))
+            .toCompletionStage().toCompletableFuture().get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+
+      Run run = new Run("0000000000000000", dir, shortBenchmark());
+      run.statsSupplier = () -> new StatisticsStore(run.benchmark, f -> {
+      });
+      AgentInfo agentInfo = new AgentInfo("test-agent", 0);
+      agentInfo.status = AgentInfo.Status.STARTING;
+      run.agents.add(agentInfo);
+      runOnContextAndWait(controller.context(), () -> controller.runs.put(run.id, run));
+
+      // The real agent registers itself through the discovery pings, and the run flows end to end.
+      JsonObject agentConfig = new JsonObject().put("name", "test-agent").put("runId", run.id);
+      vertx.deployVerticle(new AgentVerticle(), new DeploymentOptions().setConfig(agentConfig))
+            .toCompletionStage().toCompletableFuture().get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+
+      awaitOnContext(controller.context(), "the run to finish and the agent to stop", () -> run.terminateTime
+            .future().isComplete() && agentInfo.status.ordinal() >= AgentInfo.Status.STOPPED.ordinal());
+      runOnContextAndWait(controller.context(), () -> {
+         assertTrue(run.errors.isEmpty(), () -> "the run must finish without errors: " + run.errors);
+         assertSame(AgentInfo.Status.STOPPED, agentInfo.status, "the agent must stop normally");
+      });
+      assertEveryRequestWasReplied(controller);
+   }
+
+   /**
+    * The agent aborts the run when it receives a control message it cannot apply, and reports a
+    * fatal error. The controller must confirm that report, too: it stops the run, but the reply
+    * comes first. Without the reply the agent tears itself down as if the abort had never arrived,
+    * the node would leave the cluster for no reason, and the run would record a deployment failure
+    * on top of the abort.
+    */
+   @Test
+   public void shouldConfirmTheFatalErrorReportAndLeaveTheAgentUp(@TempDir Path dir) throws Exception {
+      JsonObject config = new JsonObject()
+            .put(Properties.CONTROLLER_HOST, "127.0.0.1")
+            .put(Properties.CONTROLLER_PORT, 0);
+      vertx.deployVerticle(controller, new DeploymentOptions().setConfig(config))
+            .toCompletionStage().toCompletableFuture().get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+
+      Run run = new Run("0000000000000000", dir, delayedBenchmark());
+      run.statsSupplier = () -> new StatisticsStore(run.benchmark, f -> {
+      });
+      AgentInfo agentInfo = new AgentInfo("test-agent", 0);
+      agentInfo.status = AgentInfo.Status.STARTING;
+      run.agents.add(agentInfo);
+      runOnContextAndWait(controller.context(), () -> controller.runs.put(run.id, run));
+
+      JsonObject agentConfig = new JsonObject().put("name", "test-agent").put("runId", run.id);
+      String agentDeploymentId = vertx.deployVerticle(new AgentVerticle(), new DeploymentOptions().setConfig(agentConfig))
+            .toCompletionStage().toCompletableFuture().get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+
+      // The agent registers and reports readiness; the phase starts in an hour, so nothing runs.
+      awaitOnContext(controller.context(), "the agent to report readiness",
+            () -> agentInfo.status == AgentInfo.Status.READY);
+
+      // A control message the agent cannot apply makes it abort the run with a fatal error report.
+      vertx.eventBus().publish(Feeds.control(run.id), "not a control message");
+
+      awaitOnContext(controller.context(), "the abort to fail the run",
+            () -> run.terminateTime.future().isComplete() && agentInfo.status == AgentInfo.Status.FAILED);
+
+      // The abort reply reaches the agent moments after the run failed; a rejected report would
+      // undeploy the agent only after that. The agent sends connection statistics every second, so
+      // waiting for two more of them puts the deployment check past the point where a wrongly
+      // torn-down agent would be gone.
+      int statsAtAbort = connectionStatsCount(controller);
+      awaitOnContext(controller.context(), "the agent to keep running after the abort",
+            () -> connectionStatsCount(controller) >= statsAtAbort + 2);
+      assertTrue(vertx.deploymentIDs().contains(agentDeploymentId),
+            "the agent must stay up when the abort is confirmed");
+
+      // A wrongly torn-down agent would record a deployment failure during the wait above, so the
+      // errors are read after it, on the context that writes them.
+      runOnContextAndWait(controller.context(), () -> {
+         assertEquals(1, run.errors.size(), () -> "the run must record only the abort: " + run.errors);
+         Throwable error = run.errors.get(0).error;
+         assertInstanceOf(BenchmarkExecutionException.class, error);
+         assertTrue(error.getMessage().contains("unexpected control message"),
+               () -> "the error must name the rejected control message: " + error.getMessage());
+      });
+      assertEveryRequestWasReplied(controller);
+   }
+
+   /**
+    * A non-fatal error report must be confirmed as well, and must not stop the run: an
+    * unconfirmed report would make the agent abort the run within the reply timeout, so a run
+    * that should have continued would fail instead.
+    */
+   @Test
+   public void shouldConfirmNonFatalErrorReports(@TempDir Path dir) throws Exception {
+      JsonObject config = new JsonObject()
+            .put(Properties.CONTROLLER_HOST, "127.0.0.1")
+            .put(Properties.CONTROLLER_PORT, 0);
+      vertx.deployVerticle(controller, new DeploymentOptions().setConfig(config))
+            .toCompletionStage().toCompletableFuture().get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+
+      Run run = runWithAgents(dir, AgentInfo.Status.READY);
+      run.agents.get(0).deploymentId = "test-deployment";
+      runOnContextAndWait(controller.context(), () -> controller.runs.put(run.id, run));
+
+      // The report is confirmed when the request completes instead of timing out.
+      vertx.eventBus().request(Feeds.RESPONSE,
+            new ErrorMessage("test-deployment", run.id, new BenchmarkExecutionException("a recoverable error"), false))
+            .toCompletionStage().toCompletableFuture().get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+
+      // The report was recorded, and the run was not stopped by it.
+      runOnContextAndWait(controller.context(), () -> {
+         assertEquals(1, run.errors.size(), () -> "the report must be recorded: " + run.errors);
+         assertEquals("a recoverable error", run.errors.get(0).error.getMessage());
+         assertFalse(run.terminateTime.future().isComplete(), "a non-fatal error must not stop the run");
+         assertSame(AgentInfo.Status.READY, run.agents.get(0).status, "the agent must keep running");
+      });
+      assertEveryRequestWasReplied(controller);
+   }
+
+   /** Counts the connection-statistics messages the agent sent; one arrives per statistics period. */
+   private static int connectionStatsCount(CountingController controller) {
+      return (int) controller.received.stream()
+            .filter(recorded -> recorded.body instanceof ConnectionStatsMessage).count();
+   }
+
+   /** A benchmark with one short phase that starts as soon as the run starts. */
+   private static Benchmark shortBenchmark() {
+      BenchmarkBuilder builder = BenchmarkBuilder.builder().name("real-agent-run");
+      builder.addPhase("main").always(1).duration(500)
+            .scenario()
+            .initialSequence("sequence")
+            .step(StepCatalog.SC).thinkTime(1, TimeUnit.MILLISECONDS)
+            .endStep()
+            .endSequence();
+      return builder.build();
+   }
+
+   /** A benchmark whose only phase starts in an hour, so nothing runs unless the test starts it. */
+   private static Benchmark delayedBenchmark() {
+      BenchmarkBuilder builder = BenchmarkBuilder.builder().name("fatal-agent-abort");
+      builder.addPhase("main").always(1).startTime(TimeUnit.HOURS.toMillis(1)).duration(1000)
+            .scenario()
+            .initialSequence("sequence")
+            .step(StepCatalog.SC).thinkTime(1, TimeUnit.MILLISECONDS)
+            .endStep()
+            .endSequence();
+      return builder.build();
+   }
+
    private Run runWithAgents(Path dir, AgentInfo.Status status) {
       Run run = new Run("0000000000000000", dir, Benchmark.forTesting());
       run.statsSupplier = () -> new StatisticsStore(run.benchmark, f -> {
@@ -494,6 +663,12 @@ public class ControllerLifecycleTest {
    /** Counts how often the run was handed over to be written, without writing anything. */
    private static class CountingController extends ControllerVerticle {
       final AtomicInteger persisted = new AtomicInteger();
+      final List<RecordedMessage> received = new CopyOnWriteArrayList<>();
+
+      @Override
+      Messenger createMessenger() {
+         return new RecordingMessenger(vertx, received);
+      }
 
       @Override
       void persistRun(Run run) {
@@ -504,6 +679,85 @@ public class ControllerLifecycleTest {
       /** The verticle's own pinned context, the one every foreign-thread callback hops onto. */
       Context context() {
          return context;
+      }
+   }
+
+   /**
+    * Fails when the controller left any received request unanswered, or answered it with a
+    * failure: a failed reply makes the agent abort the run as surely as no reply at all. Reads
+    * on the controller's own context: a request is recorded before its handler runs, and only
+    * that context orders the two.
+    */
+   private void assertEveryRequestWasReplied(CountingController controller) throws Exception {
+      runOnContextAndWait(controller.context(), () -> {
+         assertFalse(controller.received.isEmpty(),
+               "no request was recorded; the recording messenger is not intercepting messages");
+         List<RecordedMessage> notReplied = controller.received.stream()
+               .filter(recorded -> !recorded.replied.get() || recorded.failed.get()).toList();
+         assertTrue(notReplied.isEmpty(), () -> "the controller never confirmed " + notReplied);
+      });
+   }
+
+   /**
+    * Records every request the controller receives and how it was answered, so a test can fail
+    * when a controller branch forgets the reply or fails it: the agent would wait for the whole
+    * reply timeout and then abort a run that should have continued.
+    */
+   private static final class RecordingMessenger extends EventBusMessenger {
+      private final List<RecordedMessage> received;
+
+      RecordingMessenger(Vertx vertx, List<RecordedMessage> received) {
+         super(vertx);
+         this.received = received;
+      }
+
+      @Override
+      public Subscription onMessage(String address, Consumer<IncomingMessage> handler) {
+         return super.onMessage(address, message -> {
+            RecordedMessage recorded = new RecordedMessage(address, message.body());
+            received.add(recorded);
+            handler.accept(new IncomingMessage() {
+               @Override
+               public Object body() {
+                  return message.body();
+               }
+
+               @Override
+               public void reply(Object value) {
+                  recorded.replied.set(true);
+                  message.reply(value);
+               }
+
+               @Override
+               public void fail(String reason) {
+                  recorded.failureReason.set(reason);
+                  recorded.failed.set(true);
+                  message.fail(reason);
+               }
+            });
+         });
+      }
+   }
+
+   /** One request the controller received, and whether it was answered with a reply or a failure. */
+   private static final class RecordedMessage {
+      final String address;
+      final Object body;
+      final AtomicBoolean replied = new AtomicBoolean();
+      final AtomicBoolean failed = new AtomicBoolean();
+      final AtomicReference<String> failureReason = new AtomicReference<>();
+
+      RecordedMessage(String address, Object body) {
+         this.address = address;
+         this.body = body;
+      }
+
+      @Override
+      public String toString() {
+         String what = body == null ? "an undecodable body" : body.getClass().getSimpleName();
+         String how = failed.get() ? " (failed: " + failureReason.get() + ")"
+               : replied.get() ? "" : " (never answered)";
+         return what + " on " + address + how;
       }
    }
 
