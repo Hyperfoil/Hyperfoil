@@ -34,6 +34,7 @@ import java.util.concurrent.TimeUnit;
 import org.aesh.command.CommandException;
 import org.aesh.command.registry.CommandRegistry;
 
+import io.hyperfoil.cli.CliUtil;
 import io.hyperfoil.cli.Pager;
 import io.hyperfoil.cli.ProcessPager;
 import io.hyperfoil.client.RestClient;
@@ -218,6 +219,17 @@ public class HyperfoilCliContext {
 
    public String interruptKey() {
       return "Ctrl+C";
+   }
+
+   /**
+    * Is there a user this session can prompt (e.g. the overwrite question)?
+    * This implementation asks the local terminal: without a controlling terminal
+    * (CI, containers, piped input) there is nobody to ask. Sessions whose user is
+    * remote override it: the web console always has its browser user, and aesh reads
+    * the browser answer through the websocket.
+    */
+   public boolean canPromptUser() {
+      return CliUtil.hasControllingTerminal();
    }
 
    public Pager createPager(String pager) {

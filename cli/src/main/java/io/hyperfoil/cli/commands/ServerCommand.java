@@ -291,7 +291,8 @@ public abstract class ServerCommand implements Command<HyperfoilCommandInvocatio
    }
 
    protected boolean readYes(HyperfoilCommandInvocation invocation) throws InterruptedException {
-      if (!CliUtil.hasControllingTerminal()) {
+      // Nobody can answer (CI, containers, piped input): assume yes.
+      if (!invocation.context().canPromptUser()) {
          return true;
       }
       String line = invocation.getShell().readLine();

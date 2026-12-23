@@ -74,6 +74,11 @@ public final class CliUtil {
     * Returns whether this JVM has a controlling terminal (stdin and stdout both attached to a TTY).
     * Processes started in CI, containers, as services, or with piped input have none.
     * <p>
+    * Commands deciding whether to prompt should call
+    * {@link io.hyperfoil.cli.context.HyperfoilCliContext#canPromptUser()} instead: that is a
+    * decision per session, and a session whose user is remote (e.g. the web console) can
+    * prompt even when this JVM has no terminal.
+    * <p>
     * JDK 22 to 24 can return a non-null console even when the streams are piped, and only
     * Console#isTerminal() tells them apart. That method does not exist on Java 21, where
     * Hyperfoil compiles, so it is looked up reflectively: without it, a non-null console
