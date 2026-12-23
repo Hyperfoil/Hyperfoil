@@ -223,29 +223,20 @@ public class WebCLI extends HyperfoilCli implements WebCliProvider.WebCli {
 
    private WebCliContext createNewContext(ServerWebSocket webSocket) {
       PipedOutputStream pos = new PipedOutputStream();
-      PipedInputStream pis;
-      WebsocketOutputStream stream;
-      PrintStream output;
-      InteractiveConnection connection;
+      PipedInputStream pis = null;
+      InteractiveConnection connection = null;
+      WebCliContext ctx = null;
       try {
          pis = new PipedInputStream(pos);
-         stream = new WebsocketOutputStream(webSocket);
-         output = new PrintStream(stream, false, StandardCharsets.UTF_8);
+         WebsocketOutputStream stream = new WebsocketOutputStream(webSocket);
+         PrintStream output = new PrintStream(stream, false, StandardCharsets.UTF_8);
          connection = new InteractiveConnection(pis, output);
-      } catch (IOException e) {
-         log.error("Failed to create terminal connection", e);
-         webSocket.close();
-         throw new IllegalStateException(e);
-      }
-      // The websocket frames are UTF-8, so the session reads and writes that charset
-      // explicitly, whatever -Dfile.encoding the controller JVM was started with.
-      OutputStreamWriter inputStream = new OutputStreamWriter(pos, StandardCharsets.UTF_8);
-
-      WebCliContext ctx = new WebCliContext(vertx, inputStream, stream, webSocket);
-      ctx.setClient(new RestClient(vertx, hostname, port, ssl, true, null));
-      ctx.setOnline(true);
-
-      try {
+         // The websocket frames are UTF-8, so the session reads and writes that charset
+         // explicitly, whatever -Dfile.encoding the controller JVM was started with.
+         OutputStreamWriter inputStream = new OutputStreamWriter(pos, StandardCharsets.UTF_8);
+         ctx = new WebCliContext(vertx, inputStream, stream, webSocket);
+         ctx.setClient(new RestClient(vertx, hostname, port, ssl, true, null));
+         ctx.setOnline(true);
          var settingsBuilder = settingsBuilder(ctx, new WebCliCommandInvocation.Provider(ctx));
          // The connection owns the console's streams; the settings still name the same
          // streams so a reader of stdIn()/stdOut() does not get the controller's own.
@@ -256,6 +247,10 @@ public class WebCLI extends HyperfoilCli implements WebCliProvider.WebCli {
                .outputStream(output)
                .connection(connection);
          ctx.runner = configureRunner(ctx, settingsBuilder.build(), null);
+      } catch (IOException e) {
+         log.error("Failed to create terminal connection", e);
+         closeFailedSession(e, connection, ctx, pis, pos, webSocket);
+         throw new IllegalStateException(e);
       } catch (CommandRegistryException e) {
          closeFailedSession(e, connection, ctx, pis, pos, webSocket);
          throw new IllegalStateException(e);
@@ -329,7 +324,7 @@ public class WebCLI extends HyperfoilCli implements WebCliProvider.WebCli {
    }
 
    /**
-    * The session could not start: close what createNewContext created for it. The
+    * The session could not start: close what createNewContext created so far. The
     * browser must not be left waiting on a session that will never run, and the
     * terminal connection, the client and the pipes must not outlive it. Every step
     * runs even if an earlier one fails; a failing step is added to setupFailure
@@ -337,24 +332,24 @@ public class WebCLI extends HyperfoilCli implements WebCliProvider.WebCli {
     */
    private static void closeFailedSession(Throwable setupFailure, InteractiveConnection connection, WebCliContext ctx,
          PipedInputStream pis, PipedOutputStream pos, ServerWebSocket webSocket) {
-      try {
-         connection.close();
-      } catch (Exception e) {
-         setupFailure.addSuppressed(e);
-      }
-      try {
-         ctx.client().close();
-      } catch (Exception e) {
-         setupFailure.addSuppressed(e);
-      }
-      try {
-         pis.close();
-         pos.close();
-      } catch (IOException e) {
-         setupFailure.addSuppressed(e);
-      }
+      closeQuietly(connection, setupFailure);
+      closeQuietly(ctx == null ? null : ctx.client(), setupFailure);
+      closeQuietly(pis, setupFailure);
+      closeQuietly(pos, setupFailure);
+      // ServerWebSocket.close() returns a future, so it is not an AutoCloseable.
       try {
          webSocket.close();
+      } catch (Exception e) {
+         setupFailure.addSuppressed(e);
+      }
+   }
+
+   private static void closeQuietly(AutoCloseable resource, Throwable setupFailure) {
+      if (resource == null) {
+         return;
+      }
+      try {
+         resource.close();
       } catch (Exception e) {
          setupFailure.addSuppressed(e);
       }
