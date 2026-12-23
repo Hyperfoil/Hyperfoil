@@ -6,7 +6,6 @@ import java.nio.file.Path;
 import org.aesh.command.CommandException;
 import org.aesh.command.CommandResult;
 
-import io.hyperfoil.cli.CliUtil;
 import io.hyperfoil.cli.context.HyperfoilCommandInvocation;
 
 public class OutputCommandUtil {
@@ -16,7 +15,9 @@ public class OutputCommandUtil {
       if (output == null || output.isBlank()) {
          throw new CommandException("Output destination must not be empty");
       }
-      boolean effectiveAssumeYes = assumeYes || !CliUtil.hasControllingTerminal();
+      // Without a promptable user (CI, piped input) the commands must not block on the
+      // overwrite question: assume yes.
+      boolean effectiveAssumeYes = assumeYes || !invocation.context().canPromptUser();
       Path outputPath = Path.of(output);
       // Extension comes from the file name only, so dots in directory names don't count.
       // getFileName() is null for a root path (e.g. "/"), which has no file name to parse.
