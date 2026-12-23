@@ -46,6 +46,7 @@ public class WebCliPromptTest {
    private ServerWebSocket socket;
    private List<String> frames;
    private AeshConsoleRunner runner;
+   private WebCliContext sessionContext;
 
    @BeforeEach
    public void before() {
@@ -57,7 +58,7 @@ public class WebCliPromptTest {
       frames = new CopyOnWriteArrayList<>();
       socket = mockSocket(frames);
       PromptCommand.answered = new CountDownLatch(1);
-      PromptCommand.yes = true;
+      PromptCommand.yes = false;
    }
 
    @AfterEach
@@ -133,6 +134,26 @@ public class WebCliPromptTest {
       awaitUntil("the command's outcome on the browser", () -> sentToBrowser("declined"));
    }
 
+   @Test
+   public void sessionExpiryUnblocksTheCommandParkedOnThePrompt() throws Exception {
+      WebCLI webCli = webCliWithPromptCommand();
+      webCli.handle(socket);
+      Handler<String> onText = capturedTextHandler(socket);
+
+      onText.handle("prompt-me\n");
+
+      awaitUntil("the question on the browser", () -> sentToBrowser("Please answer"));
+
+      // The browser never answers and never reconnects: when the session expires the
+      // teardown must end the parked command instead of leaving it waiting forever.
+      capturedCloseHandler().handle(null);
+      webCli.stopSession(sessionContext);
+
+      assertTrue(PromptCommand.answered.await(TIMEOUT_MS, TimeUnit.MILLISECONDS),
+            "the parked command must end when its session expires; frames so far: " + frames);
+      assertFalse(PromptCommand.yes, "session expiry must not confirm the prompt");
+   }
+
    private boolean sentToBrowser(String text) {
       // WebsocketOutputStream batches writes, so the text may span several frames.
       return String.join("", frames).contains(text);
@@ -185,6 +206,7 @@ public class WebCliPromptTest {
          protected <CI extends HyperfoilCommandInvocation> AeshConsoleRunner configureRunner(
                HyperfoilCliContext context, Settings<CI> settings, String cliPrompt) {
             runner = super.configureRunner(context, settings, cliPrompt);
+            sessionContext = (WebCliContext) context;
             return runner;
          }
 
@@ -209,10 +231,15 @@ public class WebCliPromptTest {
       @Override
       public CommandResult execute(HyperfoilCommandInvocation invocation) throws InterruptedException {
          invocation.print("Please answer [y/N]: ");
-         yes = readYes(invocation);
-         invocation.println("prompt-me " + (yes ? "confirmed" : "declined"));
-         answered.countDown();
-         return CommandResult.SUCCESS;
+         try {
+            yes = readYes(invocation);
+            invocation.println("prompt-me " + (yes ? "confirmed" : "declined"));
+            return CommandResult.SUCCESS;
+         } finally {
+            // Count down also when an interrupt ends the command: the tests only
+            // wait for the command to end.
+            answered.countDown();
+         }
       }
    }
 }

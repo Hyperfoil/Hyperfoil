@@ -107,9 +107,7 @@ public class WebCLI extends HyperfoilCli implements WebCliProvider.WebCli {
          ScheduledFuture<?> future = SCHEDULED_EXECUTOR.schedule(() -> {
             ClosedContext closedContext = closedRunners.get(context.sessionId);
             if (closedContext != null && closedContext.closed <= System.currentTimeMillis() - SESSION_TIMEOUT) {
-               closedContext.context.runner.stop();
-               contextMap.remove(context.sessionId);
-               closedRunners.remove(context.sessionId);
+               stopSession(context);
             }
          }, SESSION_TIMEOUT, TimeUnit.MILLISECONDS);
          closedRunners.put(context.sessionId, new ClosedContext(System.currentTimeMillis(), context, future));
@@ -267,6 +265,41 @@ public class WebCLI extends HyperfoilCli implements WebCliProvider.WebCli {
       cliThread.start();
 
       return ctx;
+   }
+
+   /**
+    * The browser has been gone for the whole session timeout: no reconnect will come,
+    * so stop the session. The session's command can be parked waiting for the browser
+    * (a prompt, a pager, a file upload). Stopping the runner alone never delivers
+    * anything to a parked command, so interrupt it first, like the browser's own
+    * interrupt does; without that the command would wait until the JVM exits.
+    */
+   void stopSession(WebCliContext context) {
+      try {
+         try {
+            synchronized (context) {
+               if (context.latch != null) {
+                  context.latch.countDown();
+               } else {
+                  TerminalConnection connection = getConnection(context.runner);
+                  if (connection != null) {
+                     connection.getTerminal().raise(Signal.INT);
+                  }
+               }
+            }
+         } finally {
+            // The runner must be stopped even when the interrupt fails.
+            context.runner.stop();
+         }
+      } catch (RuntimeException e) {
+         log.error("Failed to stop expired session {}", context.sessionId, e);
+         throw e;
+      } finally {
+         // Whatever escapes here is swallowed by the scheduled task: forget the
+         // session even when the interrupt or the stop fails.
+         contextMap.remove(context.sessionId);
+         closedRunners.remove(context.sessionId);
+      }
    }
 
    private TerminalConnection getConnection(AeshConsoleRunner runner) {
