@@ -1,5 +1,6 @@
 package io.hyperfoil.webcli;
 
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -7,8 +8,10 @@ import static org.mockito.Mockito.when;
 
 import java.util.concurrent.TimeUnit;
 
+import org.aesh.AeshConsoleRunner;
 import org.aesh.command.invocation.CommandInvocationProvider;
 import org.aesh.command.registry.CommandRegistryException;
+import org.aesh.command.settings.Settings;
 import org.aesh.command.settings.SettingsBuilder;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -52,6 +55,26 @@ public class WebCliSessionTest {
       // The browser must not be left waiting on a session that will never start.
       // closeFailedSession closes the connection, the client and the pipes first and
       // the socket last, so seeing the socket closed proves the cleanup ran at all.
+      verify(socket).close();
+   }
+
+   @Test
+   public void failedRunnerConfigurationClosesTheSocket() {
+      RuntimeException boom = new RuntimeException("no runner in this test");
+      WebCLI webCli = new WebCLI(vertx) {
+         @Override
+         protected <CI extends HyperfoilCommandInvocation> AeshConsoleRunner configureRunner(
+               HyperfoilCliContext context, Settings<CI> settings, String cliPrompt) {
+            throw boom;
+         }
+      };
+
+      RuntimeException thrown = assertThrows(RuntimeException.class, () -> webCli.handle(socket));
+      // The branch must rethrow the raw failure, not wrap it in an IllegalStateException.
+      assertSame(boom, thrown);
+
+      // The RuntimeException branch cleans up like the CommandRegistryException one:
+      // the browser must not be left waiting on a session that will never start.
       verify(socket).close();
    }
 }
