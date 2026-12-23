@@ -1,0 +1,218 @@
+package io.hyperfoil.webcli;
+
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+
+import org.aesh.AeshConsoleRunner;
+import org.aesh.command.Command;
+import org.aesh.command.CommandDefinition;
+import org.aesh.command.CommandResult;
+import org.aesh.command.settings.Settings;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+
+import io.hyperfoil.cli.CliUtil;
+import io.hyperfoil.cli.commands.ServerCommand;
+import io.hyperfoil.cli.context.HyperfoilCliContext;
+import io.hyperfoil.cli.context.HyperfoilCommandInvocation;
+import io.vertx.core.Future;
+import io.vertx.core.Handler;
+import io.vertx.core.Vertx;
+import io.vertx.core.http.ServerWebSocket;
+
+/**
+ * The controller usually runs headless (container, service), so the JVM running the web
+ * console has no terminal. The browser user must still be asked: aesh reads the answer
+ * from the pipe the websocket feeds. These tests run headless too, like CI.
+ */
+public class WebCliPromptTest {
+   private static final long TIMEOUT_MS = 10_000;
+
+   private Vertx vertx;
+   private ServerWebSocket socket;
+   private List<String> frames;
+   private AeshConsoleRunner runner;
+
+   @BeforeEach
+   public void before() {
+      // A TTY-attached JVM could read the prompt through aesh even without the fix, so the
+      // test would not catch the regression there. Surefire forks with piped streams, so
+      // this runs like a headless controller.
+      assumeFalse(CliUtil.hasControllingTerminal(), "this test needs a JVM without a controlling terminal");
+      vertx = Vertx.vertx();
+      frames = new CopyOnWriteArrayList<>();
+      socket = mockSocket(frames);
+      PromptCommand.answered = new CountDownLatch(1);
+      PromptCommand.yes = true;
+   }
+
+   @AfterEach
+   public void after() throws Exception {
+      try {
+         if (runner != null) {
+            try {
+               // The browser closes the tab: same session-teardown path as production.
+               capturedCloseHandler().handle(null);
+            } finally {
+               // That teardown only schedules the session cleanup for later; stop the
+               // runner now so the console thread and the pipes do not outlive the test.
+               runner.stop();
+            }
+         }
+      } finally {
+         if (vertx != null) {
+            vertx.close().toCompletionStage().toCompletableFuture().get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+         }
+      }
+   }
+
+   @Test
+   public void browserUserAnswersThePromptOverTheWebsocket() throws Exception {
+      WebCLI webCli = webCliWithPromptCommand();
+      webCli.handle(socket);
+      Handler<String> onText = capturedTextHandler(socket);
+
+      onText.handle("prompt-me\n");
+
+      // The question must reach the browser even though this JVM has no terminal.
+      awaitUntil("the question on the browser", () -> sentToBrowser("Please answer"));
+      onText.handle("n\n");
+
+      assertTrue(PromptCommand.answered.await(TIMEOUT_MS, TimeUnit.MILLISECONDS),
+            "the command must finish after the browser answered; frames so far: " + frames);
+      assertFalse(PromptCommand.yes, "the browser answer must be honoured");
+      awaitUntil("the command's outcome on the browser", () -> sentToBrowser("declined"));
+   }
+
+   @Test
+   public void browserUserConfirmsThePromptOverTheWebsocket() throws Exception {
+      WebCLI webCli = webCliWithPromptCommand();
+      webCli.handle(socket);
+      Handler<String> onText = capturedTextHandler(socket);
+
+      onText.handle("prompt-me\n");
+
+      awaitUntil("the question on the browser", () -> sentToBrowser("Please answer"));
+      onText.handle("y\n");
+
+      assertTrue(PromptCommand.answered.await(TIMEOUT_MS, TimeUnit.MILLISECONDS),
+            "the command must finish after the browser answered; frames so far: " + frames);
+      assertTrue(PromptCommand.yes, "the browser answer must be honoured");
+      awaitUntil("the command's outcome on the browser", () -> sentToBrowser("confirmed"));
+   }
+
+   @Test
+   public void eofFromTheBrowserDeclinesThePrompt() throws Exception {
+      WebCLI webCli = webCliWithPromptCommand();
+      webCli.handle(socket);
+      Handler<String> onText = capturedTextHandler(socket);
+
+      onText.handle("prompt-me\n");
+
+      awaitUntil("the question on the browser", () -> sentToBrowser("Please answer"));
+      // Ctrl+D: readLine() returns null when the input delivers EOF.
+      onText.handle("\u0004");
+
+      assertTrue(PromptCommand.answered.await(TIMEOUT_MS, TimeUnit.MILLISECONDS),
+            "the command must finish after EOF; frames so far: " + frames);
+      assertFalse(PromptCommand.yes, "EOF must decline the question");
+      awaitUntil("the command's outcome on the browser", () -> sentToBrowser("declined"));
+   }
+
+   private boolean sentToBrowser(String text) {
+      // WebsocketOutputStream batches writes, so the text may span several frames.
+      return String.join("", frames).contains(text);
+   }
+
+   private ServerWebSocket mockSocket(List<String> frames) {
+      ServerWebSocket webSocket = mock(ServerWebSocket.class);
+      when(webSocket.query()).thenReturn("prompt-test");
+      doAnswer(invocation -> {
+         frames.add(invocation.getArgument(0));
+         return Future.succeededFuture();
+      }).when(webSocket).writeTextMessage(anyString());
+      return webSocket;
+   }
+
+   private void awaitUntil(String what, BooleanSupplier condition) throws InterruptedException {
+      CountDownLatch satisfied = new CountDownLatch(1);
+      long timerId = vertx.setPeriodic(20, id -> {
+         if (condition.getAsBoolean()) {
+            satisfied.countDown();
+         }
+      });
+      try {
+         if (!satisfied.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+            throw new AssertionError("Timed out after " + TIMEOUT_MS + "ms waiting for " + what
+                  + "; frames so far: " + frames);
+         }
+      } finally {
+         vertx.cancelTimer(timerId);
+      }
+   }
+
+   @SuppressWarnings({ "unchecked", "rawtypes" })
+   private Handler<String> capturedTextHandler(ServerWebSocket webSocket) {
+      ArgumentCaptor<Handler<String>> captor = ArgumentCaptor.forClass((Class) Handler.class);
+      verify(webSocket).textMessageHandler(captor.capture());
+      return captor.getValue();
+   }
+
+   @SuppressWarnings({ "unchecked", "rawtypes" })
+   private Handler<Void> capturedCloseHandler() {
+      ArgumentCaptor<Handler<Void>> captor = ArgumentCaptor.forClass((Class) Handler.class);
+      verify(socket).closeHandler(captor.capture());
+      return captor.getValue();
+   }
+
+   private WebCLI webCliWithPromptCommand() {
+      return new WebCLI(vertx) {
+         @Override
+         protected <CI extends HyperfoilCommandInvocation> AeshConsoleRunner configureRunner(
+               HyperfoilCliContext context, Settings<CI> settings, String cliPrompt) {
+            runner = super.configureRunner(context, settings, cliPrompt);
+            return runner;
+         }
+
+         @Override
+         protected List<Class<? extends Command>> getCommands() {
+            List<Class<? extends Command>> commands = super.getCommands();
+            commands.add(PromptCommand.class);
+            return commands;
+         }
+      };
+   }
+
+   /**
+    * Prints a confirmation question and reads the answer, like Export, Report, Inspect
+    * and Kill do, and prints the outcome so the test can see it on the websocket.
+    */
+   @CommandDefinition(name = "prompt-me", description = "Prints a question and reads the answer.")
+   public static class PromptCommand extends ServerCommand {
+      static volatile boolean yes;
+      static volatile CountDownLatch answered;
+
+      @Override
+      public CommandResult execute(HyperfoilCommandInvocation invocation) throws InterruptedException {
+         invocation.print("Please answer [y/N]: ");
+         yes = readYes(invocation);
+         invocation.println("prompt-me " + (yes ? "confirmed" : "declined"));
+         answered.countDown();
+         return CommandResult.SUCCESS;
+      }
+   }
+}

@@ -75,6 +75,14 @@ class WebCliContext extends HyperfoilCliContext {
    }
 
    @Override
+   public boolean canPromptUser() {
+      // This context exists only with a browser session attached, and aesh reads the
+      // browser answer through the pipe the websocket feeds: prompt whatever terminal
+      // the controller JVM itself has.
+      return true;
+   }
+
+   @Override
    public synchronized Pager createPager(String pager) {
       latch = new CountDownLatch(1);
       return new WebPager();
