@@ -2,11 +2,13 @@ package io.hyperfoil.webcli;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStreamWriter;
 import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
 import java.io.PrintStream;
 import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
@@ -222,15 +224,22 @@ public class WebCLI extends HyperfoilCli implements WebCliProvider.WebCli {
    private WebCliContext createNewContext(ServerWebSocket webSocket) {
       PipedOutputStream pos = new PipedOutputStream();
       PipedInputStream pis;
+      WebsocketOutputStream stream;
+      PrintStream output;
+      InteractiveConnection connection;
       try {
          pis = new PipedInputStream(pos);
+         stream = new WebsocketOutputStream(webSocket);
+         output = new PrintStream(stream, false, StandardCharsets.UTF_8);
+         connection = new InteractiveConnection(pis, output);
       } catch (IOException e) {
-         log.error("Failed to create input stream", e);
+         log.error("Failed to create terminal connection", e);
          webSocket.close();
          throw new IllegalStateException(e);
       }
-      OutputStreamWriter inputStream = new OutputStreamWriter(pos);
-      WebsocketOutputStream stream = new WebsocketOutputStream(webSocket);
+      // The websocket frames are UTF-8, so the session reads and writes that charset
+      // explicitly, whatever -Dfile.encoding the controller JVM was started with.
+      OutputStreamWriter inputStream = new OutputStreamWriter(pos, StandardCharsets.UTF_8);
 
       WebCliContext ctx = new WebCliContext(vertx, inputStream, stream, webSocket);
       ctx.setClient(new RestClient(vertx, hostname, port, ssl, true, null));
@@ -238,14 +247,21 @@ public class WebCLI extends HyperfoilCli implements WebCliProvider.WebCli {
 
       try {
          var settingsBuilder = settingsBuilder(ctx, new WebCliCommandInvocation.Provider(ctx));
+         // The connection owns the console's streams; the settings still name the same
+         // streams so a reader of stdIn()/stdOut() does not get the controller's own.
          settingsBuilder.inputStream(pis)
                .persistHistory(false)
                .historySize(Integer.MAX_VALUE)
-               .outputStreamError(new PrintStream(stream))
-               .outputStream(new PrintStream(stream));
+               .outputStreamError(output)
+               .outputStream(output)
+               .connection(connection);
          ctx.runner = configureRunner(ctx, settingsBuilder.build(), null);
       } catch (CommandRegistryException e) {
+         closeFailedSession(e, connection, ctx, pis, pos, webSocket);
          throw new IllegalStateException(e);
+      } catch (RuntimeException e) {
+         closeFailedSession(e, connection, ctx, pis, pos, webSocket);
+         throw e;
       }
 
       webSocket.writeTextMessage("__HYPERFOIL_SESSION_START__\n");
@@ -309,6 +325,55 @@ public class WebCLI extends HyperfoilCli implements WebCliProvider.WebCli {
          this.closed = closed;
          this.context = context;
          this.future = future;
+      }
+   }
+
+   /**
+    * The session could not start: close what createNewContext created for it. The
+    * browser must not be left waiting on a session that will never run, and the
+    * terminal connection, the client and the pipes must not outlive it. Every step
+    * runs even if an earlier one fails; a failing step is added to setupFailure
+    * instead of hiding the setup failure.
+    */
+   private static void closeFailedSession(Throwable setupFailure, InteractiveConnection connection, WebCliContext ctx,
+         PipedInputStream pis, PipedOutputStream pos, ServerWebSocket webSocket) {
+      try {
+         connection.close();
+      } catch (Exception e) {
+         setupFailure.addSuppressed(e);
+      }
+      try {
+         ctx.client().close();
+      } catch (Exception e) {
+         setupFailure.addSuppressed(e);
+      }
+      try {
+         pis.close();
+         pos.close();
+      } catch (IOException e) {
+         setupFailure.addSuppressed(e);
+      }
+      try {
+         webSocket.close();
+      } catch (Exception e) {
+         setupFailure.addSuppressed(e);
+      }
+   }
+
+   /**
+    * aesh decides whether a connection is interactive from the controller JVM's stdin and
+    * refuses to read prompts on a connection that is not. This connection reads the pipe
+    * the websocket feeds, and the browser user can always answer: it stays interactive
+    * whatever terminal the controller JVM has.
+    */
+   private static class InteractiveConnection extends TerminalConnection {
+      InteractiveConnection(InputStream input, PrintStream output) throws IOException {
+         super(StandardCharsets.UTF_8, input, output, null);
+      }
+
+      @Override
+      public boolean isInteractive() {
+         return true;
       }
    }
 
