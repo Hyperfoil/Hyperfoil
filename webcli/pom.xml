@@ -12,7 +12,7 @@
     <artifactId>hyperfoil-webcli</artifactId>
 
     <name>Hyperfoil WebCLI</name>
-    <url>https://github.com/RedHatPerf/Hyperfoil</url>
+    <url>https://github.com/hyperfoil/hyperfoil</url>
 
     <properties>
     </properties>

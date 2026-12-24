@@ -11,7 +11,7 @@
     <artifactId>hyperfoil-clustering</artifactId>
 
     <name>Hyperfoil Clustering</name>
-    <url>https://github.com/RedHatPerf/Hyperfoil</url>
+    <url>https://github.com/hyperfoil/hyperfoil</url>
 
     <properties>
         <io.hyperfoil.clustered>true</io.hyperfoil.clustered>

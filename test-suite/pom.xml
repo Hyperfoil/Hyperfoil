@@ -10,7 +10,7 @@
 
     <artifactId>hyperfoil-test-suite</artifactId>
     <name>Hyperfoil Test-Suite</name>
-    <url>https://github.com/RedHatPerf/Hyperfoil</url>
+    <url>https://github.com/hyperfoil/hyperfoil</url>
 
     <properties>
         <junit.excluded.categories>io.hyperfoil.test.Benchmark</junit.excluded.categories>
