@@ -1,0 +1,27 @@
+name: http-loop-benchmark
+agents: !foreach
+  items: !param AGENTS
+  do:
+    !param ITEM:
+      user: root
+      sshKey: id_rsa
+      dir: !concat [ "/tmp/hyperfoil-agent-", !param ITEM ]
+      extras: -Dio.hyperfoil.cpu.watchdog.idle.threshold=0
+http:
+  host: http://http-server
+  port: !param HTTP_PORT 8080
+phases:
+- !param PHASE main:
+    atOnce:
+      usersPerAgent: 1
+      scenario:
+        initialSequences:
+        - test:
+          - loop:
+              counterVar: counter
+              repeats: !param REPEATS
+              steps:
+              - httpRequest:
+                  GET: /
+              - thinkTime:
+                  duration: !param PAUSE 5ms
