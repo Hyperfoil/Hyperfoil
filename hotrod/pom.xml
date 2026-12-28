@@ -90,7 +90,7 @@
                         <include>**/*Test.java</include>
                         <include>**/*.yaml</include>
                     </includes>
-                    <argLine>--add-opens java.base/java.lang=ALL-UNNAMED</argLine>
+                    <argLine>--add-opens java.base/java.lang=ALL-UNNAMED @{jacoco.argLine}</argLine>
                 </configuration>
             </plugin>
         </plugins>
