@@ -95,6 +95,7 @@
         <version.assertj>3.27.7</version.assertj>
         <version.eddsa>0.3.0</version.eddsa>
         <version.fabric8.kubernetes-client>8.0.0</version.fabric8.kubernetes-client>
+        <version.jacoco>0.8.16</version.jacoco>
         <version.jkube.maven-plugin>1.20.0</version.jkube.maven-plugin>
         <version.hdrhistogram>2.2.2</version.hdrhistogram>
         <version.javaparser>3.28.2</version.javaparser>
@@ -122,6 +123,8 @@
 
         <exec.skip>true</exec.skip>
         <module.skipCopyDependencies>false</module.skipCopyDependencies>
+        <!-- Empty unless the coverage profile is active. -->
+        <jacoco.argLine></jacoco.argLine>
         <!-- code formatting -->
         <format.skip>false</format.skip>
         <formatter-maven-plugin.version>2.29.0</formatter-maven-plugin.version>
@@ -621,7 +624,7 @@
                             <include>**/*TestCase.java</include>
                             <include>**/*Test.java</include>
                         </includes>
-                        <argLine>--add-opens java.base/java.lang=ALL-UNNAMED</argLine>
+                        <argLine>--add-opens java.base/java.lang=ALL-UNNAMED @{jacoco.argLine}</argLine>
                     </configuration>
                 </plugin>
 
@@ -742,6 +745,42 @@
     </build>
 
     <profiles>
+        <profile>
+            <id>coverage</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.jacoco</groupId>
+                        <artifactId>jacoco-maven-plugin</artifactId>
+                        <version>${version.jacoco}</version>
+                        <executions>
+                            <execution>
+                                <id>prepare-coverage-agent</id>
+                                <goals>
+                                    <goal>prepare-agent</goal>
+                                </goals>
+                                <configuration>
+                                    <propertyName>jacoco.argLine</propertyName>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>coverage-report</id>
+                                <phase>verify</phase>
+                                <goals>
+                                    <goal>report</goal>
+                                </goals>
+                                <configuration>
+                                    <formats>
+                                        <format>HTML</format>
+                                        <format>XML</format>
+                                    </formats>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
         <profile>
             <id>release</id>
             <activation>

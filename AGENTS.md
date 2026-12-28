@@ -54,6 +54,10 @@ handlers, parsers, `Statistics`, connections, request timeouts.
   is needed.
 - HTTP behaviour: extend `BaseHttpScenarioTest` (embedded Vert.x server); override `threads()` to return
   `1` for deterministic tests.
+- Per-module coverage: `mvn -pl <module> -Pcoverage verify`. Agents should read
+  `<module>/target/site/jacoco/jacoco.xml` for missed lines and branches, not the HTML report. The HTML
+  report is for human browsing at `<module>/target/site/jacoco/index.html`. Reports only include tests
+  from that module. Use coverage to find untested behaviour, not as a target to maximize.
 - No sleeps or timing assertions that depend on machine speed.
 - `test-suite` runs can write multi-GB logs (`target/log.txt`); mind disk space, especially on tmpfs.
 
