@@ -122,13 +122,14 @@ public class ControllerVerticle extends AbstractVerticle {
       }, 2);
       server = new ControllerServer(this, startCountDown);
       vertx.exceptionHandler(throwable -> log.error("Uncaught error: ", throwable));
-      if (Files.exists(Controller.RUN_DIR)) {
+      Path runDir = runDir();
+      if (Files.exists(runDir)) {
          try {
-            Files.list(Controller.RUN_DIR).forEach(this::updateRuns);
+            Files.list(runDir).forEach(this::updateRuns);
          } catch (IOException e) {
             log.error("Could not list run dir contents", e);
          } catch (Exception e) {
-            log.error("Cannot load previous runs from {}", Controller.RUN_DIR, e);
+            log.error("Cannot load previous runs from {}", runDir, e);
          }
       }
       //noinspection ResultOfMethodCallIgnored
@@ -559,7 +560,7 @@ public class ControllerVerticle extends AbstractVerticle {
    Run createRun(Benchmark benchmark, String description) {
       ensureMaxInMemoryRuns();
       String runId = String.format("%04X", runIds.getAndIncrement());
-      Path runDir = Controller.RUN_DIR.resolve(runId);
+      Path runDir = runDir().resolve(runId);
       //noinspection ResultOfMethodCallIgnored
       runDir.toFile().mkdirs();
       Run run = new Run(runId, runDir, benchmark);
@@ -581,7 +582,7 @@ public class ControllerVerticle extends AbstractVerticle {
             log.info("Unloading run {}", r.id);
             r.unload();
             r.statsSupplier = () -> {
-               Path statsPath = Controller.RUN_DIR.resolve(r.id).resolve(DEFAULT_STATS_JSON);
+               Path statsPath = r.dir.resolve(DEFAULT_STATS_JSON);
                return loadStats(statsPath, r.benchmark);
             };
          });
@@ -1036,7 +1037,7 @@ public class ControllerVerticle extends AbstractVerticle {
    private Map<String, String> getRunProperties(Run run) {
       Map<String, String> properties = new HashMap<>();
       properties.put("RUN_ID", run.id);
-      properties.put("RUN_DIR", Controller.RUN_DIR.resolve(run.id).toAbsolutePath().toString());
+      properties.put("RUN_DIR", run.dir.toAbsolutePath().toString());
       if (run.description != null) {
          properties.put("RUN_DESCRIPTION", run.description);
       }
@@ -1288,7 +1289,7 @@ public class ControllerVerticle extends AbstractVerticle {
 
    public Benchmark ensureBenchmark(Run run) throws ParserException {
       if (run.benchmark.source() == null) {
-         File yamlSource = Controller.RUN_DIR.resolve(run.id).resolve(run.benchmark.name() + ".yaml").toFile();
+         File yamlSource = run.dir.resolve(run.benchmark.name() + ".yaml").toFile();
          if (yamlSource.exists() && yamlSource.isFile()) {
             BenchmarkSource source = PersistenceUtil.load(yamlSource.toPath());
             if (source != null) {
@@ -1311,7 +1312,14 @@ public class ControllerVerticle extends AbstractVerticle {
    }
 
    public Path getRunDir(Run run) {
-      return Controller.RUN_DIR.resolve(run.id);
+      return run.dir;
+   }
+
+   /**
+    * The directory for this controller's runs.
+    */
+   Path runDir() {
+      return Controller.RUN_DIR;
    }
 
    public JsonObject getConfig() {
