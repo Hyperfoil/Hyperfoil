@@ -6,7 +6,7 @@ import java.util.Map;
 import io.hyperfoil.api.deployment.DeployedAgent;
 import io.hyperfoil.api.session.PhaseInstance;
 
-class AgentInfo {
+public class AgentInfo {
    final String name;
    final int id;
    String nodeId;

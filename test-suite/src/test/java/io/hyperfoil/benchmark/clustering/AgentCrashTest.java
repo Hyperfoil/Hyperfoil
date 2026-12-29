@@ -19,6 +19,7 @@ import org.junit.jupiter.api.condition.OS;
 
 import io.hyperfoil.api.config.BenchmarkBuilder;
 import io.hyperfoil.client.RestClient;
+import io.hyperfoil.clustering.AgentInfo;
 import io.hyperfoil.controller.Client;
 import io.hyperfoil.controller.model.Agent;
 import io.hyperfoil.controller.model.Run;
@@ -84,12 +85,12 @@ public class AgentCrashTest extends BaseClusteredTest {
                   .withFailMessage("The run ended without blaming %s: %s", DOOMED, info.errors)
                   .anySatisfy(error -> assertThat(error).startsWith(DOOMED + ":"));
             // Survivor should stop cleanly, killed agent must be marked FAILED
-            assertThat(agent(info, SURVIVOR).status)
+            assertThat(status(agent(info, SURVIVOR)))
                   .withFailMessage("%s did not shut down cleanly, so the run was not torn down properly", SURVIVOR)
-                  .isEqualTo("STOPPED");
-            assertThat(agent(info, DOOMED).status)
+                  .isEqualTo(AgentInfo.Status.STOPPED);
+            assertThat(status(agent(info, DOOMED)))
                   .withFailMessage("%s was killed but the run reports it as %s", DOOMED, agent(info, DOOMED).status)
-                  .isEqualTo("FAILED");
+                  .isEqualTo(AgentInfo.Status.FAILED);
             executed = true;
          } finally {
             if (!run.get().completed) {
@@ -105,7 +106,7 @@ public class AgentCrashTest extends BaseClusteredTest {
       while (System.currentTimeMillis() < deadline) {
          Run info = run.get();
          if (info.started != null && info.agents.size() == 2
-               && info.agents.stream().noneMatch(agent -> "STARTING".equals(agent.status))) {
+               && info.agents.stream().noneMatch(agent -> status(agent) == AgentInfo.Status.STARTING)) {
             return;
          }
          if (info.completed) {
@@ -132,6 +133,10 @@ public class AgentCrashTest extends BaseClusteredTest {
    private static Agent agent(Run info, String name) {
       return info.agents.stream().filter(agent -> name.equals(agent.name)).findFirst()
             .orElseThrow(() -> new AssertionError("No agent named " + name + " in " + info.agents));
+   }
+
+   private static AgentInfo.Status status(Agent agent) {
+      return AgentInfo.Status.valueOf(agent.status);
    }
 
    private static long killAgent(String runId, String name) throws IOException, InterruptedException {
