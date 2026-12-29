@@ -104,6 +104,10 @@ handlers, parsers, `Statistics`, connections, request timeouts.
 ## Writing and comments
 
 - Keep code comments simple: short sentences, plain words, no idioms.
+- Do not reword or restructure existing comments or Javadoc unless the code they describe
+  changes. Keep text that is still correct, and add only what the new behavior needs.
+- Do not move design notes between class-level and method-level Javadoc. Keep public
+  documentation stable.
 - A comment describes the code as it is now, never how it was before. When you change code,
   update its comment.
 - No numbered step comments ("1. Deploy...", "2. Wait...") walking through a method: the code
