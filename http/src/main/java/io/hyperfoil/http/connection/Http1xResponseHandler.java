@@ -17,7 +17,6 @@ import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.util.AsciiString;
 import io.netty.util.ByteProcessor;
-import io.netty.util.CharsetUtil;
 
 public class Http1xResponseHandler extends BaseResponseHandler {
    private static final Logger log = LogManager.getLogger(Http1xResponseHandler.class);
@@ -481,27 +480,9 @@ public class Http1xResponseHandler extends BaseResponseHandler {
          // The session's executor can complete the request (nulling the handlers) between the
          // isCompleted check above and this read.
          if (handlers != null && handlers.requiresHandlingHeaders(request)) {
-            handleHeader(buf, startOfName, endOfName, startOfValue, endOfValue, request);
+            request.onHeader(buf, startOfName, endOfName, startOfValue, endOfValue);
          }
       }
-   }
-
-   private static void handleHeader(ByteBuf buf, int startOfName, int endOfName, int startOfValue, int endOfValue,
-         HttpRequest request) {
-      AsciiString name = Util.toAsciiString(buf, startOfName, endOfName - startOfName);
-      final int valueLen = endOfValue - startOfValue;
-      // HTTP 1.1 RFC admit just latin header values, but still; better be safe and check it
-      final CharSequence value;
-      // Java Compact strings already perform this check, why doing it again?
-      // AsciiString allocate the backed byte[] just once, saving to create/cache
-      // a tmp one just to read buf content, if it won't be backed by a byte[] as well.
-      if (Util.isAscii(buf, startOfValue, valueLen)) {
-         value = Util.toAsciiString(buf, startOfValue, valueLen);
-      } else {
-         // the built-in method has the advantage vs Util.toString that the backing byte[] is cached, if ever happen
-         value = buf.toString(startOfName, valueLen, CharsetUtil.UTF_8);
-      }
-      request.onHeader(name, value);
    }
 
    @Override
