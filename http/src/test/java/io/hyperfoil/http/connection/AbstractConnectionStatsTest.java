@@ -71,6 +71,14 @@ public abstract class AbstractConnectionStatsTest extends BaseHttpScenarioTest {
       connectionStats.stats
             .forEach((tag, lowHigh) -> assertThat(lowHigh.low).describedAs(tag).isLessThanOrEqualTo(lowHigh.high));
       connectionStats.stats.forEach((tag, lowHigh) -> assertThat(lowHigh.low).describedAs(tag).isGreaterThanOrEqualTo(0));
+      assertNoConnectFailures(connectionStats.stats);
+   }
+
+   private static void assertNoConnectFailures(Map<String, LowHigh> stats) {
+      LowHigh connectFailures = stats.get("connect failures");
+      assertThat(connectFailures).as("connect failures must be reported even when zero").isNotNull();
+      assertThat(connectFailures.low).as("no TCP connect failures expected when server is running").isZero();
+      assertThat(connectFailures.high).as("no TCP connect failures expected when server is running").isZero();
    }
 
    protected Map<String, LowHigh> testConcurrent(boolean errors) {
@@ -123,6 +131,7 @@ public abstract class AbstractConnectionStatsTest extends BaseHttpScenarioTest {
       connectionStats.stats
             .forEach((tag, lowHigh) -> assertThat(lowHigh.low).describedAs(tag).isLessThanOrEqualTo(lowHigh.high));
       connectionStats.stats.forEach((tag, lowHigh) -> assertThat(lowHigh.low).describedAs(tag).isGreaterThanOrEqualTo(0));
+      assertNoConnectFailures(connectionStats.stats);
       return connectionStats.stats;
    }
 

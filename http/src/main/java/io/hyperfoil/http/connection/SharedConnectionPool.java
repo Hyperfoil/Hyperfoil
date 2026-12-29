@@ -449,6 +449,7 @@ public class SharedConnectionPool extends ConnectionPoolStats implements HttpCon
 
    private void onConnectFailure() {
       failures++;
+      incrementConnectFailures();
       connecting--;
       eventLoop.schedule(checkCreateConnections, 50, TimeUnit.MILLISECONDS);
    }

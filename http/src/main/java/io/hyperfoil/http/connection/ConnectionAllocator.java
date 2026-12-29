@@ -40,6 +40,7 @@ class ConnectionAllocator extends ConnectionPoolStats implements HttpConnectionP
             log.error("Cannot create connection to " + authority, err);
             // TODO retry couple of times?
             blockedSessions.decrementUsed();
+            incrementConnectFailures();
             consumer.accept(null);
          } else {
             log.debug("Created {} to {}", conn, authority);

@@ -2,6 +2,7 @@ package io.hyperfoil.http.connection;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import io.hyperfoil.api.connection.ConnectionStatsConsumer;
 import io.hyperfoil.core.util.Watermarks;
@@ -13,6 +14,9 @@ public class ConnectionPoolStats {
    protected final Watermarks inFlight = new Watermarks();
    protected final Watermarks blockedSessions = new Watermarks();
    protected final Map<String, Watermarks> typeStats = new HashMap<>();
+   // Number of TCP connection-creation failures since the last visitConnectionStats() call.
+   // Accessed from the pool event loop and the statistics collection thread.
+   private final AtomicInteger connectFailures = new AtomicInteger();
 
    ConnectionPoolStats(String authority) {
       this.authority = authority;
@@ -34,6 +38,10 @@ public class ConnectionPoolStats {
       return usedConnections.current();
    }
 
+   protected void incrementConnectFailures() {
+      connectFailures.incrementAndGet();
+   }
+
    public void visitConnectionStats(ConnectionStatsConsumer consumer) {
       consumer.accept(authority, "in-flight requests", inFlight.minUsed(), inFlight.maxUsed());
       inFlight.resetStats();
@@ -47,6 +55,9 @@ public class ConnectionPoolStats {
          entry.getValue().resetStats();
          consumer.accept(authority, entry.getKey(), min, max);
       }
+      int failures = connectFailures.getAndSet(0);
+      // Report zero as well; StatisticsStore expects a sample from each agent on every visit.
+      consumer.accept(authority, "connect failures", failures, failures);
    }
 
    protected String tagConnection(HttpConnection connection) {

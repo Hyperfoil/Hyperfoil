@@ -3,6 +3,8 @@ package io.hyperfoil.controller;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import java.io.StringWriter;
+import java.util.HashMap;
+import java.util.Map;
 
 import org.junit.jupiter.api.Test;
 
@@ -14,6 +16,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.hyperfoil.api.config.Benchmark;
 import io.hyperfoil.api.config.SLA;
 import io.hyperfoil.api.statistics.StatisticsSnapshot;
+import io.hyperfoil.core.util.LowHigh;
 import io.vertx.core.json.JsonObject;
 
 public class JsonWriterTest {
@@ -65,5 +68,31 @@ public class JsonWriterTest {
          double expectedValue = expectedPercentileValues[i];
          assertEquals(expectedValue, p.get(percentileName).asDouble(), "Percentile " + percentileName);
       }
+   }
+
+   @Test
+   public void shouldWriteConnectionStats() throws Exception {
+      var benchmark = Benchmark.forTesting();
+      StatisticsStore store = new StatisticsStore(benchmark, f -> {
+      });
+      Map<String, Map<String, LowHigh>> connectionStats = new HashMap<>();
+      connectionStats.computeIfAbsent("localhost:8080", authority -> new HashMap<>())
+            .put("connect failures", new LowHigh(3, 3));
+      store.recordConnectionStats("agent1", System.currentTimeMillis(), connectionStats);
+
+      StringWriter writer = new StringWriter();
+      JsonFactory jfactory = new JsonFactory();
+      jfactory.setCodec(new ObjectMapper());
+      try (JsonGenerator jGenerator = jfactory.createGenerator(writer)) {
+         JsonWriter.writeArrayJsons(store, jGenerator, new JsonObject());
+      }
+
+      ObjectMapper mapper = new ObjectMapper();
+      JsonNode root = mapper.readTree(writer.toString());
+      JsonNode failures = root.path("connections").path("localhost:8080").path("connect failures");
+      assertEquals(1, failures.size());
+      assertEquals("agent1", failures.get(0).path("agent").asText());
+      assertEquals(3, failures.get(0).path("min").asInt());
+      assertEquals(3, failures.get(0).path("max").asInt());
    }
 }
