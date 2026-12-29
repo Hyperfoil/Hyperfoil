@@ -2,6 +2,7 @@ package io.hyperfoil.hotrod.steps;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BiConsumer;
 
 import org.infinispan.client.hotrod.exceptions.HotRodTimeoutException;
 
@@ -21,6 +22,7 @@ import io.hyperfoil.hotrod.resource.HotRodResource;
 public class HotRodRequestStep extends StatisticsStep implements ResourceUtilizer, SLA.Provider, StartTimeSource {
 
    final HotRodResource.Key futureWrapperKey;
+   private final CompletionCallback.Key completionCallbackKey = new CompletionCallback.Key();
    final SerializableFunction<Session, HotRodOperation> operation;
    final SerializableFunction<Session, String> cacheName;
    final MetricSelector metricSelector;
@@ -66,11 +68,12 @@ public class HotRodRequestStep extends StatisticsStep implements ResourceUtilize
       Statistics statistics = session.statistics(id(), metric);
 
       HotRodResource resource = session.getResource(futureWrapperKey);
+      CompletionCallback callback = session.getResource(completionCallbackKey);
 
       this.createStartTimestamp(session, this.useSessionStartTime, resource.timestamps);
       this.setFiredTimestampMillis(session);
 
-      CompletableFuture future;
+      CompletableFuture<?> future;
       if (HotRodOperation.PUT.equals(operation)) {
          future = remoteCache.putAsync(key, value);
       } else if (HotRodOperation.GET.equals(operation)) {
@@ -82,21 +85,15 @@ public class HotRodRequestStep extends StatisticsStep implements ResourceUtilize
       resource.set(future);
       statistics.incrementRequests(this, session);
 
-      future.exceptionally(t -> {
-         trackResponseError(session, metric, t);
-         return null;
-      });
-      future.thenRun(() -> {
-         trackResponseSuccess(session, metric);
-         assert session.executor().inEventLoop();
-         session.proceed();
-      });
+      callback.arm(metric);
+      future.whenComplete(callback);
       return true;
    }
 
    @Override
    public void reserve(Session session) {
       session.declareResource(futureWrapperKey, HotRodResource::new);
+      session.declareResource(completionCallbackKey, () -> new CompletionCallback(this, session));
    }
 
    private void trackResponseError(Session session, String metric, Object ex) {
@@ -145,5 +142,38 @@ public class HotRodRequestStep extends StatisticsStep implements ResourceUtilize
       assert session.executor().inEventLoop();
       HotRodResource resource = session.getResource(futureWrapperKey);
       resource.setFiredTimestampMillis(System.currentTimeMillis());
+   }
+
+   /**
+    * Per-session completion callback. It is armed before each request so that completing the
+    * future does not allocate a new lambda.
+    */
+   private static final class CompletionCallback implements BiConsumer<Object, Throwable>, Session.Resource {
+      private final HotRodRequestStep step;
+      private final Session session;
+      private String metric;
+
+      private CompletionCallback(HotRodRequestStep step, Session session) {
+         this.step = step;
+         this.session = session;
+      }
+
+      void arm(String metric) {
+         this.metric = metric;
+      }
+
+      @Override
+      public void accept(Object result, Throwable t) {
+         assert session.executor().inEventLoop();
+         if (t != null) {
+            step.trackResponseError(session, metric, t);
+         } else {
+            step.trackResponseSuccess(session, metric);
+            session.proceed();
+         }
+      }
+
+      static final class Key implements Session.ResourceKey<CompletionCallback> {
+      }
    }
 }
