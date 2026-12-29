@@ -17,8 +17,11 @@ import io.hyperfoil.api.statistics.Statistics;
 import io.hyperfoil.core.impl.EventLoops;
 import io.hyperfoil.http.HttpRequestPool;
 import io.hyperfoil.http.statistics.HttpStats;
+import io.hyperfoil.impl.Util;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.util.AsciiString;
+import io.netty.util.CharsetUtil;
 import io.netty.util.concurrent.EventExecutor;
 
 /**
@@ -230,6 +233,56 @@ public class HttpRequest extends Request {
          header0(header, value);
       } else {
          EventLoops.runQueued(executor, new ResponseEvent(this).setHeader(header, value));
+      }
+   }
+
+   /**
+    * Delivers an HTTP/1.x response header to the handlers on the session's executor. On the
+    * inline path the header is created inside the method that invokes the handlers, so the
+    * short-lived name and value can stay within the same compiled code. On the queued path the
+    * header is copied on the connection's event loop before the event is queued; the receive
+    * buffer may be reused as soon as this method returns.
+    */
+   public void onHeader(ByteBuf buf, int startOfName, int endOfName, int startOfValue, int endOfValue) {
+      EventExecutor executor = session.executor();
+      if (executor.inEventLoop()) {
+         if (isCompleted()) {
+            // The request completed before this header arrived, e.g. it timed out. The code
+            // that completed the request also releases it.
+            return;
+         }
+         // Do not move these allocations above the executor check. The queued path would then use
+         // the same objects, and the JIT might have to allocate them on this path too.
+         AsciiString name = Util.toAsciiString(buf, startOfName, endOfName - startOfName);
+         final int valueLen = endOfValue - startOfValue;
+         // HTTP 1.1 RFC admit just latin header values, but still; better be safe and check it
+         final CharSequence value;
+         // Java Compact strings already perform this check, why doing it again?
+         // AsciiString allocate the backed byte[] just once, saving to create/cache
+         // a tmp one just to read buf content, if it won't be backed by a byte[] as well.
+         if (Util.isAscii(buf, startOfValue, valueLen)) {
+            value = Util.toAsciiString(buf, startOfValue, valueLen);
+         } else {
+            // the built-in method has the advantage vs Util.toString that the backing byte[] is cached, if ever happen
+            value = buf.toString(startOfValue, valueLen, CharsetUtil.UTF_8);
+         }
+         enter();
+         try {
+            handlers().handleHeader(this, name, value);
+         } finally {
+            exit();
+         }
+         session.proceed();
+      } else {
+         AsciiString name = Util.toAsciiString(buf, startOfName, endOfName - startOfName);
+         final int valueLen = endOfValue - startOfValue;
+         final CharSequence value;
+         if (Util.isAscii(buf, startOfValue, valueLen)) {
+            value = Util.toAsciiString(buf, startOfValue, valueLen);
+         } else {
+            value = buf.toString(startOfValue, valueLen, CharsetUtil.UTF_8);
+         }
+         EventLoops.runQueued(executor, new ResponseEvent(this).setHeader(name, value));
       }
    }
 

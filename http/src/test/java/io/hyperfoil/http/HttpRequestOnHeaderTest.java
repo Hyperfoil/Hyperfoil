@@ -11,6 +11,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.RejectedExecutionException;
@@ -26,6 +27,7 @@ import io.hyperfoil.http.api.HttpConnection;
 import io.hyperfoil.http.api.HttpRequest;
 import io.hyperfoil.http.api.HttpResponseHandlers;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import io.netty.util.concurrent.EventExecutor;
 
 /**
@@ -75,6 +77,50 @@ public class HttpRequestOnHeaderTest {
    }
 
    @Test
+   public void testRawHeaderRunsInlineOnSessionExecutor() {
+      when(executor.inEventLoop()).thenReturn(true);
+      byte[] name = "content-type".getBytes(StandardCharsets.US_ASCII);
+      byte[] value = "text/plain".getBytes(StandardCharsets.US_ASCII);
+      ByteBuf buf = Unpooled.buffer();
+      try {
+         buf.writeBytes(name);
+         buf.writeByte(':');
+         int startOfValue = buf.writerIndex();
+         buf.writeBytes(value);
+         request.onHeader(buf, 0, name.length, startOfValue, startOfValue + value.length);
+         assertEquals(1, handlers.headerCount, "The header must reach the handlers synchronously");
+         assertEquals("content-type", handlers.lastHeader.toString());
+         assertEquals("text/plain", handlers.lastValue.toString());
+         verify(session).proceed();
+         assertEquals(0, queuedTasks.size(), "Nothing must be queued on the session executor");
+      } finally {
+         buf.release();
+      }
+   }
+
+   @Test
+   public void testRawHeaderWithNonAsciiValueRunsInlineOnSessionExecutor() {
+      when(executor.inEventLoop()).thenReturn(true);
+      byte[] name = "x-note".getBytes(StandardCharsets.US_ASCII);
+      byte[] value = "caf\u00e9".getBytes(StandardCharsets.UTF_8);
+      ByteBuf buf = Unpooled.buffer();
+      try {
+         buf.writeBytes(name);
+         buf.writeByte(':');
+         int startOfValue = buf.writerIndex();
+         buf.writeBytes(value);
+         request.onHeader(buf, 0, name.length, startOfValue, startOfValue + value.length);
+         assertEquals(1, handlers.headerCount, "The header must reach the handlers synchronously");
+         assertEquals("x-note", handlers.lastHeader.toString());
+         assertEquals("caf\u00e9", handlers.lastValue.toString());
+         verify(session).proceed();
+         assertEquals(0, queuedTasks.size(), "Nothing must be queued on the session executor");
+      } finally {
+         buf.release();
+      }
+   }
+
+   @Test
    public void testHeaderQueuedOffSessionExecutor() {
       // the mock executor reports inEventLoop() == false by default
       request.onHeader(HEADER_NAME, HEADER_VALUE);
@@ -84,6 +130,56 @@ public class HttpRequestOnHeaderTest {
       assertEquals(1, handlers.headerCount, "The queued event must reach the handlers");
       assertSame(HEADER_NAME, handlers.lastHeader);
       assertSame(HEADER_VALUE, handlers.lastValue);
+      verify(session).proceed();
+   }
+
+   @Test
+   public void testRawHeaderQueuedOffSessionExecutorIsCopied() {
+      byte[] name = "content-type".getBytes(StandardCharsets.US_ASCII);
+      byte[] value = "text/plain".getBytes(StandardCharsets.US_ASCII);
+      ByteBuf buf = Unpooled.buffer();
+      try {
+         buf.writeBytes(name);
+         buf.writeByte(':');
+         int startOfValue = buf.writerIndex();
+         buf.writeBytes(value);
+         request.onHeader(buf, 0, name.length, startOfValue, startOfValue + value.length);
+         assertEquals(1, queuedTasks.size(), "The event must be queued on the session executor");
+         for (int i = 0; i < buf.writerIndex(); i++) {
+            buf.setByte(i, 'x');
+         }
+      } finally {
+         buf.release();
+      }
+      drainQueuedTasks();
+      assertEquals(1, handlers.headerCount, "The queued event must reach the handlers");
+      assertEquals("content-type", handlers.lastHeader.toString());
+      assertEquals("text/plain", handlers.lastValue.toString());
+      verify(session).proceed();
+   }
+
+   @Test
+   public void testRawHeaderWithNonAsciiValueQueuedOffSessionExecutorIsCopied() {
+      byte[] name = "x-note".getBytes(StandardCharsets.US_ASCII);
+      byte[] value = "caf\u00e9".getBytes(StandardCharsets.UTF_8);
+      ByteBuf buf = Unpooled.buffer();
+      try {
+         buf.writeBytes(name);
+         buf.writeByte(':');
+         int startOfValue = buf.writerIndex();
+         buf.writeBytes(value);
+         request.onHeader(buf, 0, name.length, startOfValue, startOfValue + value.length);
+         assertEquals(1, queuedTasks.size(), "The event must be queued on the session executor");
+         for (int i = 0; i < buf.writerIndex(); i++) {
+            buf.setByte(i, 'x');
+         }
+      } finally {
+         buf.release();
+      }
+      drainQueuedTasks();
+      assertEquals(1, handlers.headerCount, "The queued event must reach the handlers");
+      assertEquals("x-note", handlers.lastHeader.toString());
+      assertEquals("caf\u00e9", handlers.lastValue.toString());
       verify(session).proceed();
    }
 
