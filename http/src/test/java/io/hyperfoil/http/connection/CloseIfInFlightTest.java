@@ -6,7 +6,6 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Field;
-import java.util.Deque;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -84,7 +83,6 @@ public class CloseIfInFlightTest {
       Session session = newSession();
       HttpRequest request = HttpRequestPool.get(session).acquire();
       HttpRequest otherRequest = HttpRequestPool.get(session).acquire();
-      Deque<HttpRequest> inflights = inFlights(connection);
 
       // the request is not in flight: the connection must stay open
       connection.closeIfInFlight(request);
@@ -92,21 +90,21 @@ public class CloseIfInFlightTest {
       assertEquals(0, closes.get(), "Must not close while the request is not in flight");
 
       // the request is in flight: the connection must be closed on its event loop
-      runOnConnectionLoop(() -> inflights.add(request));
+      runOnConnectionLoop(() -> connection.addInflight(request));
       connection.closeIfInFlight(request);
       awaitDecisions();
       assertEquals(1, closes.get(), "Must close while the request is in flight");
       assertTrue(connectionLoop.inEventLoop(closedOn.get()), "close() must run on the connection's event loop");
 
       // the request completed and was removed: no further close
-      runOnConnectionLoop(() -> inflights.remove(request));
+      runOnConnectionLoop(() -> connection.removeInflight());
       connection.closeIfInFlight(request);
       awaitDecisions();
       assertEquals(1, closes.get(), "Must not close again once the request is not in flight");
 
       // a different request reuses the connection: closing must check that this request is
       // in flight, not that the connection is busy
-      runOnConnectionLoop(() -> inflights.add(otherRequest));
+      runOnConnectionLoop(() -> connection.addInflight(otherRequest));
       connection.closeIfInFlight(request);
       awaitDecisions();
       assertEquals(1, closes.get(), "Must not close when only a different request is in flight");
@@ -123,8 +121,7 @@ public class CloseIfInFlightTest {
       Http1xConnection connection = newHttp1xConnection(c -> closes.incrementAndGet());
       Session session = newSession();
       HttpRequest request = HttpRequestPool.get(session).acquire();
-      Deque<HttpRequest> inflights = inFlights(connection);
-      runOnConnectionLoop(() -> inflights.add(request));
+      runOnConnectionLoop(() -> connection.addInflight(request));
 
       // pause the connection's event loop so the queued cleanup cannot run yet
       CountDownLatch loopPaused = new CountDownLatch(1);
@@ -141,7 +138,7 @@ public class CloseIfInFlightTest {
       assertTrue(loopPaused.await(5, TimeUnit.SECONDS), "Event loop did not pause in time");
       try {
          // the completion cleanup that removes the request from the in-flight queue...
-         connectionLoop.execute(() -> inflights.remove(request));
+         connectionLoop.execute(() -> connection.removeInflight());
          // ...and the close decision made from another thread while the request is still in the
          // queue: the decision must not see the request because the cleanup runs first
          connection.closeIfInFlight(request);
@@ -348,15 +345,6 @@ public class CloseIfInFlightTest {
    // the in-flight queue and the stream table belong to the connection's event loop: mutate them there
    private void runOnConnectionLoop(Runnable task) throws Exception {
       connectionLoop.submit(task).sync();
-   }
-
-   @SuppressWarnings("unchecked")
-   private static Deque<HttpRequest> inFlights(Http1xConnection connection) throws Exception {
-      // the in-flight queue is normally filled through the write path, which needs a live channel;
-      // the decision under test reads the queue alone
-      Field field = Http1xConnection.class.getDeclaredField("inflights");
-      field.setAccessible(true);
-      return (Deque<HttpRequest>) field.get(connection);
    }
 
    @SuppressWarnings("unchecked")
