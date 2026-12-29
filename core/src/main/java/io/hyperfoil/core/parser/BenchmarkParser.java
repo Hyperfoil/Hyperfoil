@@ -29,6 +29,7 @@ import java.util.ServiceLoader;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.error.YAMLException;
 import org.yaml.snakeyaml.events.CollectionEndEvent;
 import org.yaml.snakeyaml.events.CollectionStartEvent;
 import org.yaml.snakeyaml.events.DocumentEndEvent;
@@ -103,7 +104,12 @@ public class BenchmarkParser extends AbstractMappingParser<BenchmarkBuilder> {
    public BenchmarkBuilder builder(BenchmarkSource source, Map<String, String> templateParams) throws ParserException {
       Yaml yaml = new Yaml();
 
-      Iterator<Event> events = yaml.parse(new StringReader(source.yaml)).iterator();
+      Iterator<Event> events;
+      try {
+         events = yaml.parse(new StringReader(source.yaml)).iterator();
+      } catch (YAMLException e) {
+         throw Context.transformException(e);
+      }
       events = new TemplateIterator(events, templateParams);
       if (DEBUG_PARSER) {
          events = new DebugIterator<>(events);
@@ -148,27 +154,31 @@ public class BenchmarkParser extends AbstractMappingParser<BenchmarkBuilder> {
       int depth = 0;
       boolean isValue = false;
       boolean isName = false;
-      for (Event event : yaml.parse(new StringReader(source))) {
-         if (event instanceof ScalarEvent) {
-            ScalarEvent se = (ScalarEvent) event;
-            if ("!param".equalsIgnoreCase((se.getTag()))) {
-               String value = se.getValue();
-               if (value.isEmpty()) {
-                  throw new ParserException(event, "Cannot use !param with empty value!");
+      try {
+         for (Event event : yaml.parse(new StringReader(source))) {
+            if (event instanceof ScalarEvent) {
+               ScalarEvent se = (ScalarEvent) event;
+               if ("!param".equalsIgnoreCase((se.getTag()))) {
+                  String value = se.getValue();
+                  if (value.isEmpty()) {
+                     throw new ParserException(event, "Cannot use !param with empty value!");
+                  }
+                  String[] parts = value.split(" +", 2);
+                  paramsWithDefaults.put(parts[0], parts.length > 1 ? parts[1] : null);
+               } else if (isName) {
+                  name = se.getValue();
                }
-               String[] parts = value.split(" +", 2);
-               paramsWithDefaults.put(parts[0], parts.length > 1 ? parts[1] : null);
-            } else if (isName) {
-               name = se.getValue();
+               isValue = !isValue;
+               isName = depth == 1 && isValue && "name".equals(se.getValue());
+            } else if (event instanceof CollectionStartEvent) {
+               ++depth;
+            } else if (event instanceof CollectionEndEvent) {
+               --depth;
+               isValue = false;
             }
-            isValue = !isValue;
-            isName = depth == 1 && isValue && "name".equals(se.getValue());
-         } else if (event instanceof CollectionStartEvent) {
-            ++depth;
-         } else if (event instanceof CollectionEndEvent) {
-            --depth;
-            isValue = false;
          }
+      } catch (YAMLException e) {
+         throw Context.transformException(e);
       }
       if (name == null) {
          throw new BenchmarkDefinitionException("Cannot find name for this benchmark");

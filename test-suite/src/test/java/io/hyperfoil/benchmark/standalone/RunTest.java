@@ -4,7 +4,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -50,6 +52,32 @@ public class RunTest extends BaseBenchmarkTest {
       LoadAndRun cmd = new LoadAndRun();
       int result = cmd.exec(new String[] { "not-found.hf.yaml" });
       assertEquals(CommandResult.FAILURE.getResultValue(), result);
+   }
+
+   @Test
+   public void testRunMalformedYaml(@TempDir Path tempDir) throws IOException {
+      Path benchmarkFile = tempDir.resolve("malformed.hf.yaml");
+      Files.writeString(benchmarkFile, """
+            name: malformed
+            reader:
+              message: Streaming response received, size: ${response.length()}
+            """);
+
+      PrintStream originalOut = System.out;
+      ByteArrayOutputStream output = new ByteArrayOutputStream();
+      System.setOut(new PrintStream(output, true, StandardCharsets.UTF_8));
+      int result;
+      try {
+         result = new LoadAndRun().exec(new String[] { benchmarkFile.toString() });
+      } finally {
+         System.setOut(originalOut);
+      }
+
+      String console = output.toString(StandardCharsets.UTF_8);
+      assertEquals(CommandResult.FAILURE.getResultValue(), result);
+      assertTrue(console.contains("YAML is malformed at line 3, column 45"), console);
+      assertTrue(console.contains("Failed to parse the benchmark."), console);
+      assertFalse(console.contains("Unknown error"), console);
    }
 
    @Test
