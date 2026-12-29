@@ -150,19 +150,34 @@ public class HttpRequest extends Request {
 
    public void cancel(Throwable cause) {
       if (isRunning()) {
-         enter();
-         try {
-            handlers.handleThrowable(this, cause);
-         } catch (SessionStopException e) {
-            // ignore - the cancelled request decided to stop its session, too
-         } catch (Exception e) {
-            log.error(new FormattedMessage("{} {} threw an exception when cancelling", session.uniqueId(), this), e);
-         } finally {
-            exit();
-            release();
-         }
+         cancel0(cause);
          session.proceed();
       }
+   }
+
+   private void cancel0(Throwable cause) {
+      enter();
+      try {
+         handlers.handleThrowable(this, cause);
+      } catch (SessionStopException e) {
+         // ignore - the cancelled request decided to stop its session, too
+      } catch (Throwable t) {
+         log.error(new FormattedMessage("{} {} threw an exception when cancelling", session.uniqueId(), this), t);
+      } finally {
+         exit();
+         completeAndRelease();
+      }
+   }
+
+   /**
+    * Completes the request if a handler did not, and returns it to the pool. Does nothing if
+    * the request is already released, e.g. by a session reset.
+    */
+   private void completeAndRelease() {
+      if (!isCompleted()) {
+         setCompleted();
+      }
+      release();
    }
 
    /**
