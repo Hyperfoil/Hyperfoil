@@ -1,7 +1,5 @@
 package io.hyperfoil.http.connection;
 
-import java.util.ArrayDeque;
-import java.util.Deque;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
@@ -39,7 +37,7 @@ class Http1xConnection extends ChannelDuplexHandler implements HttpConnection {
    private static final boolean trace = log.isTraceEnabled();
    private static final byte[] HTTP1_1 = { ' ', 'H', 'T', 'T', 'P', '/', '1', '.', '1', '\r', '\n' };
 
-   private final Deque<HttpRequest> inflights;
+   private final InflightQueue inflights;
    private final BiConsumer<HttpConnection, Throwable> activationHandler;
    private final boolean secure;
    private final int pipeliningLimit;
@@ -58,7 +56,7 @@ class Http1xConnection extends ChannelDuplexHandler implements HttpConnection {
 
    Http1xConnection(HttpClientPoolImpl client, BiConsumer<HttpConnection, Throwable> handler) {
       this.activationHandler = handler;
-      this.inflights = new ArrayDeque<>(client.config().pipeliningLimit());
+      this.inflights = new InflightQueue(client.config().pipeliningLimit());
       this.secure = client.isSecure();
       this.pipeliningLimit = client.config().pipeliningLimit();
    }
@@ -197,7 +195,7 @@ class Http1xConnection extends ChannelDuplexHandler implements HttpConnection {
          releasePoolAndPulse();
          return;
       }
-      inflights.add(request);
+      addInflight(request);
       ChannelPromise writePromise = ctx.newPromise();
       request.markSent(writePromise);
       writePromise.addListener(request);
@@ -208,6 +206,13 @@ class Http1xConnection extends ChannelDuplexHandler implements HttpConnection {
          ctx.writeAndFlush(buf, writePromise);
       }
       pool.afterRequestSent(this);
+   }
+
+   /**
+    * Adds the request to the in-flight queue.
+    */
+   void addInflight(HttpRequest request) {
+      inflights.add(request);
    }
 
    private void writeHeader(ByteBuf buf, byte[] name, byte[] value) {
@@ -248,7 +253,7 @@ class Http1xConnection extends ChannelDuplexHandler implements HttpConnection {
 
    @Override
    public boolean removeRequest(int streamId, HttpRequest request) {
-      HttpRequest req = inflights.poll();
+      HttpRequest req = removeInflight();
       if (req == null) {
          // cancel() was called before draining the queue
          return false;
@@ -256,6 +261,14 @@ class Http1xConnection extends ChannelDuplexHandler implements HttpConnection {
          throw new IllegalStateException();
       }
       return true;
+   }
+
+   /**
+    * Removes the request at the head of the in-flight queue.
+    * Returns null when the queue is empty.
+    */
+   HttpRequest removeInflight() {
+      return inflights.poll();
    }
 
    @Override
