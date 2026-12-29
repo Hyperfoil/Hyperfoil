@@ -5,6 +5,8 @@ import java.util.Stack;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import org.yaml.snakeyaml.error.MarkedYAMLException;
+import org.yaml.snakeyaml.error.YAMLException;
 import org.yaml.snakeyaml.events.Event;
 import org.yaml.snakeyaml.events.MappingEndEvent;
 import org.yaml.snakeyaml.events.MappingStartEvent;
@@ -21,11 +23,18 @@ public class Context {
       this.events = events;
    }
 
-   private ParserException transformException(org.yaml.snakeyaml.parser.ParserException e) {
-      StringBuilder sb = new StringBuilder("YAML is malformed at line ")
-            .append(e.getProblemMark().getLine() + 1)
-            .append(", column ").append(e.getProblemMark().getColumn() + 1)
-            .append(": ").append(e.getProblem());
+   static ParserException transformException(YAMLException e) {
+      StringBuilder sb = new StringBuilder("YAML is malformed");
+      if (e instanceof MarkedYAMLException marked && marked.getProblemMark() != null) {
+         sb.append(" at line ").append(marked.getProblemMark().getLine() + 1)
+               .append(", column ").append(marked.getProblemMark().getColumn() + 1);
+      }
+      String problem = e instanceof MarkedYAMLException marked ? marked.getProblem() : null;
+      if (problem != null) {
+         sb.append(": ").append(problem);
+      } else if (e.getMessage() != null) {
+         sb.append(": ").append(e.getMessage());
+      }
       return new ParserException(sb.toString());
    }
 
@@ -47,7 +56,7 @@ public class Context {
    public boolean hasNext() throws ParserException {
       try {
          return events.hasNext();
-      } catch (org.yaml.snakeyaml.parser.ParserException e) {
+      } catch (YAMLException e) {
          throw transformException(e);
       }
    }
@@ -56,7 +65,7 @@ public class Context {
       if (peeked == null) {
          try {
             return events.next();
-         } catch (org.yaml.snakeyaml.parser.ParserException e) {
+         } catch (YAMLException e) {
             throw transformException(e);
          }
       } else {
@@ -70,7 +79,7 @@ public class Context {
       if (peeked == null) {
          try {
             peeked = events.next();
-         } catch (org.yaml.snakeyaml.parser.ParserException e) {
+         } catch (YAMLException e) {
             throw transformException(e);
          }
       }
