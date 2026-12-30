@@ -25,8 +25,6 @@ import org.apache.sshd.common.io.IoOutputStream;
 import org.apache.sshd.common.io.IoReadFuture;
 import org.apache.sshd.common.util.buffer.ByteArrayBuffer;
 import org.apache.sshd.common.util.io.output.NullOutputStream;
-import org.apache.sshd.scp.client.ScpClient;
-import org.apache.sshd.scp.client.ScpClientCreator;
 import org.apache.sshd.sftp.client.SftpClient;
 import org.apache.sshd.sftp.client.SftpClientFactory;
 
@@ -58,7 +56,6 @@ public class SshDeployedAgent implements DeployedAgent {
    private ClientSession session;
    private ChannelShell shellChannel;
    private Consumer<Throwable> exceptionHandler;
-   private ScpClient scpClient;
    private PrintStream commandStream;
 
    public SshDeployedAgent(String name, String runId, String username, String hostname, String sshKey, int port, String dir,
@@ -95,11 +92,29 @@ public class SshDeployedAgent implements DeployedAgent {
    }
 
    public void deploy(ClientSession session, Consumer<Throwable> exceptionHandler) {
+      deploy(session, Properties.get(Properties.FILE_TRANSFER_CLIENT, FileTransfer.PROTOCOL_SCP), exceptionHandler);
+   }
+
+   public void deploy(ClientSession session, String fileTransferClient, Consumer<Throwable> exceptionHandler) {
       this.session = session;
       this.exceptionHandler = exceptionHandler;
 
-      this.scpClient = ScpClientCreator.instance().createScpClient(session);
+      FileTransfer fileTransfer;
+      try {
+         fileTransfer = new FileTransfer(session, fileTransferClient);
+      } catch (IOException | IllegalArgumentException e) {
+         exceptionHandler.accept(new DeploymentException("Failed to initialize file transfer", e));
+         return;
+      }
 
+      try (fileTransfer) {
+         deployAgent(session, fileTransfer);
+      } catch (IOException e) {
+         log.error("Failed closing file transfer for agent: {}", name, e);
+      }
+   }
+
+   private void deployAgent(ClientSession session, FileTransfer fileTransfer) {
       try {
          this.shellChannel = session.createShellChannel();
          shellChannel.setStreaming(ClientChannel.Streaming.Async);
@@ -175,19 +190,19 @@ public class SshDeployedAgent implements DeployedAgent {
          String remoteChecksum = remoteMd5.remove(filename);
          if (!entry.getValue().equals(remoteChecksum)) {
             log.debug("MD5 mismatch {}/{}, copying {}", entry.getValue(), remoteChecksum, entry.getKey());
+            log.debug("Starting file transfer for {}", filename);
             fileToUpload.add(entry.getKey());
          }
          startAgentCommmand.append(dir).append(AGENTLIB).append('/').append(filename).append(':');
       }
-      if (!fileToUpload.isEmpty()) {
-         try {
-            scpClient.upload(fileToUpload.toArray(String[]::new), dir + AGENTLIB + "/",
-                  ScpClient.Option.PreserveAttributes);
-         } catch (IOException e) {
-            exceptionHandler.accept(e);
-            return;
-         }
+      long startTime = System.nanoTime();
+      try {
+         fileTransfer.upload(fileToUpload, dir + AGENTLIB);
+      } catch (IOException e) {
+         exceptionHandler.accept(e);
+         return;
       }
+      log.info("File transfer completed in {} ms", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startTime));
       if (!remoteMd5.isEmpty()) {
          StringBuilder rmCommand = new StringBuilder();
          // Drop those files that are not on classpath
@@ -205,7 +220,7 @@ public class SshDeployedAgent implements DeployedAgent {
          String filename = log4jConfigurationFile.substring(log4jConfigurationFile.lastIndexOf(File.separatorChar) + 1);
          try {
             String targetFile = dir + AGENTLIB + "/" + filename;
-            scpClient.upload(log4jConfigurationFile, targetFile, ScpClient.Option.PreserveAttributes);
+            fileTransfer.upload(log4jConfigurationFile, targetFile);
             startAgentCommmand.append(" -D").append(Properties.LOG4J2_CONFIGURATION_FILE)
                   .append("=file://").append(targetFile);
          } catch (IOException e) {
