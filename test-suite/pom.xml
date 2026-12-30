@@ -13,7 +13,7 @@
     <url>https://github.com/hyperfoil/hyperfoil</url>
 
     <properties>
-        <junit.excluded.categories>io.hyperfoil.test.Benchmark</junit.excluded.categories>
+        <junit.excluded.categories>io.hyperfoil.test.Benchmark,io.hyperfoil.test.Container</junit.excluded.categories>
         <module.skipCopyDependencies>true</module.skipCopyDependencies>
     </properties>
 
@@ -26,6 +26,13 @@
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter-api</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers</artifactId>
+            <version>${version.testcontainers}</version>
             <scope>test</scope>
         </dependency>
 
@@ -129,9 +136,33 @@
 
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>copy-dependencies-for-containers</id>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>copy-dependencies</goal>
+                        </goals>
+                        <configuration>
+                            <includeScope>test</includeScope>
+                            <excludeClassifiers>test,tests</excludeClassifiers>
+                            <excludeArtifactIds>hyperfoil-cli,hyperfoil-webcli</excludeArtifactIds>
+                            <skip>false</skip>
+                            <silent>true</silent>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
                 <configuration>
                     <excludedGroups>${junit.excluded.categories}</excludedGroups>
+                    <excludes>
+                        <exclude>io/hyperfoil/e2e/*Test.java</exclude>
+                    </excludes>
                     <systemPropertyVariables>
                         <!-- controller/agent root dir (benchmarks, runs, hooks, agent logs) -->
                         <io.hyperfoil.rootdir>${project.build.directory}/hyperfoil</io.hyperfoil.rootdir>
@@ -139,6 +170,28 @@
                         <java.io.tmpdir>${project.build.directory}/tmp</java.io.tmpdir>
                     </systemPropertyVariables>
                 </configuration>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-failsafe-plugin</artifactId>
+                <version>3.7.0</version>
+                <executions>
+                    <execution>
+                        <goals>
+                            <goal>integration-test</goal>
+                            <goal>verify</goal>
+                        </goals>
+                        <configuration>
+                            <includes>
+                                <include>io/hyperfoil/e2e/*Test.java</include>
+                            </includes>
+                            <excludedGroups>${junit.excluded.categories}</excludedGroups>
+                            <redirectTestOutputToFile>true</redirectTestOutputToFile>
+                            <trimStackTrace>false</trimStackTrace>
+                        </configuration>
+                    </execution>
+                </executions>
             </plugin>
 
             <plugin>

@@ -1,4 +1,4 @@
-package io.hyperfoil.clustering.jgroups;
+package io.hyperfoil.e2e;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+import io.hyperfoil.clustering.jgroups.JGroupsClusterManager;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
@@ -27,12 +28,11 @@ import io.vertx.core.spi.cluster.RegistrationInfo;
  * interface is taken away underneath the JVM. Nothing in the JVM can ask for that, so the node has to be a
  * process the test can start, address and cut off from the outside, and the control socket is the narrowest
  * thing that makes a {@code ClusterManager} drivable that way: one line in, one line out, no RPC framework and
- * no serialization to get wrong. Keeping it to one {@code main} also keeps the container a stock JDK image with
- * the module's own output mounted into it, rather than an image that has to be built before the test can run.
+ * no serialization to get wrong. The node runs on the shared test image with the test classpath mounted into it.
  * <p>
  * Addressing comes from system properties because the shipped {@code jgroups-tcp.xml} already reads all of it
- * from system properties - see {@link JGroupsContainerPartitionTest}, which is the only test in the module
- * running that file rather than a copy of it. Joining, though, is a command rather than something {@code main}
+ * from system properties - see {@link JGroupsContainerPartitionTest}, which runs that file directly rather
+ * than a copy of it. Joining, though, is a command rather than something {@code main}
  * does on its own: the cluster network is attached after the container is up, and a channel created before that
  * would bind to an address the container does not have yet.
  * <p>

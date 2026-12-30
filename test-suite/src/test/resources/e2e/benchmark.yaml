@@ -1,0 +1,20 @@
+name: benchmark
+agents: !foreach
+  items: !param AGENTS
+  do:
+    !param ITEM:
+      user: root
+      sshKey: id_rsa
+      dir: !concat [ "/tmp/hyperfoil-agent-", !param ITEM ]
+      extras: !concat [ "-Dio.hyperfoil.cpu.watchdog.idle.threshold=0", !param EXTRA_EXTRAS "" ]
+phases:
+- !param PHASE main:
+    always:
+      usersPerAgent: 1
+      startTime: !param START_TIME 0s
+      duration: !param DURATION 500ms
+      scenario:
+        initialSequences:
+        - test:
+          - thinkTime:
+              duration: 1ms
