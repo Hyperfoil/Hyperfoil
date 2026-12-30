@@ -1,4 +1,4 @@
-package io.hyperfoil.clustering.jgroups;
+package io.hyperfoil.e2e;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -32,7 +32,6 @@ import org.testcontainers.DockerClientFactory;
 import org.testcontainers.containers.BindMode;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
-import org.testcontainers.utility.DockerImageName;
 
 import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.model.ContainerNetwork;
@@ -41,17 +40,16 @@ import com.github.dockerjava.api.model.Network.Ipam;
 /**
  * Partitions a three node cluster by taking the network interface away from one container, then gives it back.
  * <p>
- * Every other partition test in this module induces the split <em>inside</em> the protocol stack, with
- * {@code DISCARD} dropping messages between protocols, in one JVM, on loopback. Here the fault is below the JVM
+ * The in-JVM partition tests induce the split <em>inside</em> the protocol stack, with
+ * {@code DISCARD} dropping messages between protocols, on loopback. Here the fault is below the JVM
  * entirely - {@code docker network disconnect} removes the container's veth - and the nodes are three separate
  * JVMs in three separate network namespaces. What that buys over the in-stack tests:
  * <ul>
- * <li>This is the only test that forms a cluster on the <strong>shipped {@code jgroups-tcp.xml} itself</strong>,
- * byte for byte, rather than on a copy carrying test deltas ({@link JGroupsStackParseTest} reads the shipped
- * file but never connects). It needs no deltas: the file already takes its bind address, port and
- * {@code initial_hosts} from system properties, and giving every node its own container removes the reasons
- * {@code jgroups-tcp-test.xml} had to override them. Failure detection therefore runs at production timings,
- * which nothing else here does.</li>
+ * <li>This test forms a cluster directly on the <strong>shipped {@code jgroups-tcp.xml} itself</strong>,
+ * byte for byte, rather than on a copy carrying test deltas. It needs no deltas: the file already takes its
+ * bind address, port and {@code initial_hosts} from system properties, and giving every node its own container
+ * removes the reasons {@code jgroups-tcp-test.xml} had to override them. Failure detection therefore runs at
+ * production timings.</li>
  * <li>The sockets are real and so is the recovery. The split is a genuine split brain - the {@code MergeView}
  * that ends it reports two subgroups - and TCPPING has to rediscover across it before MERGE3 can stitch the
  * halves back together.</li>
@@ -76,16 +74,13 @@ import com.github.dockerjava.api.model.Network.Ipam;
  * {@code initial_hosts} is static: a node that came back on a different address would be unreachable for a
  * reason that has nothing to do with what is under test.
  * <p>
- * Tagged {@code Container} rather than {@code Benchmark} like the clustered tests in {@code test-suite}, because
- * what it needs is a Docker daemon rather than time and load, but excluded from the default build by the same
- * {@code -P benchmark} switch. It skips rather than fails where no daemon is reachable. It takes around 70s,
- * nearly all of it the wait above; buying that back would mean tuning the one stack this test exists to
- * leave alone.
+ * Tagged {@code Container} rather than {@code Benchmark} because what it needs is a Docker daemon rather than
+ * time and load. It is excluded from the default build and runs with {@code -P benchmark}. It skips rather than
+ * fails where no daemon is reachable. It takes around 70s, nearly all of it the wait above; buying that back
+ * would mean tuning the one stack this test exists to leave alone.
  */
 @Tag("io.hyperfoil.test.Container")
 public class JGroupsContainerPartitionTest {
-   /** The base image {@code distribution/src/main/docker/Dockerfile} ships on - a stock JDK, nothing built. */
-   private static final String IMAGE = "registry.access.redhat.com/ubi9/openjdk-21:1.23";
    private static final int JGROUPS_PORT = 7800;
    private static final int CONTROL_PORT = 9000;
 
@@ -284,17 +279,15 @@ public class JGroupsContainerPartitionTest {
          this.name = name;
          this.address = address;
          Path target = moduleTarget();
-         // Mounted rather than baked into an image: the module's own output is what is under test, and a bind
-         // mount keeps the test honest about which classes it ran as well as keeping the image a stock JDK.
-         this.container = new GenericContainer<>(DockerImageName.parse(IMAGE))
+         // Mounted rather than baked into the image so the container runs the same classes as the test.
+         this.container = new GenericContainer<>(SshImage.get())
                .withExposedPorts(CONTROL_PORT)
-               .withFileSystemBind(requireBuilt(target.resolve("classes")), "/app/classes", BindMode.READ_ONLY)
                .withFileSystemBind(requireBuilt(target.resolve("test-classes")), "/app/test-classes",
                      BindMode.READ_ONLY)
                .withFileSystemBind(requireBuilt(target.resolve("dependency")), "/app/libs", BindMode.READ_ONLY)
                // The image's entrypoint is a launcher script that expects a packaged application.
                .withCreateContainerCmdModifier(cmd -> cmd.withEntrypoint("java"))
-               .withCommand("-cp", "/app/classes:/app/test-classes:/app/libs/*",
+               .withCommand("-cp", "/app/test-classes:/app/libs/*",
                      // Everything the shipped stack needs, which is why it needs no test-only copy. The
                      // addresses are the ones the cluster network is about to hand out.
                      "-Djgroups.bind.address=" + address,
@@ -305,9 +298,8 @@ public class JGroupsContainerPartitionTest {
                      ContainerNode.class.getName())
                .waitingFor(Wait.forLogMessage(".*ContainerNode listening.*\\n", 1)
                      .withStartupTimeout(Duration.ofMinutes(2)))
-               // Straight to stdout rather than through a logger: there is no SLF4J provider on this module's
-               // test classpath, and when this test fails on a machine nobody can attach to, the three nodes'
-               // view changes in the surefire output are the only thing that explains why.
+               // Straight to stdout rather than through a logger: when this test fails on a machine nobody can
+               // attach to, the three nodes' view changes in the output are the only thing that explains why.
                .withLogConsumer(frame -> System.out.print("[" + name + "] " + frame.getUtf8String()));
       }
 
