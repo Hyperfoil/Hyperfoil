@@ -1,6 +1,11 @@
 FROM registry.access.redhat.com/ubi9/openjdk-21:1.23
 USER root
-RUN microdnf install -y openssh-server openssh-clients && microdnf clean all \
+RUN microdnf install -y openssh-server openssh-clients zsh shadow-utils \
+    && curl -fsSL https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm -o /tmp/epel-release.rpm \
+    && rpm -ivh /tmp/epel-release.rpm \
+    && microdnf install -y dash fish \
+    && microdnf clean all \
+    && rm -f /tmp/epel-release.rpm \
     && ssh-keygen -A \
     && mkdir -p /root/.ssh /var/run/sshd \
     && chmod 700 /root/.ssh \
