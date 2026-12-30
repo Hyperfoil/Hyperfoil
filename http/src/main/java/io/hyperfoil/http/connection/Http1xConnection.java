@@ -36,6 +36,7 @@ class Http1xConnection extends ChannelDuplexHandler implements HttpConnection {
    private static final Logger log = LogManager.getLogger(Http1xConnection.class);
    private static final boolean trace = log.isTraceEnabled();
    private static final byte[] HTTP1_1 = { ' ', 'H', 'T', 'T', 'P', '/', '1', '.', '1', '\r', '\n' };
+   private static final Consumer<Http1xConnection> CLOSE_FN = Http1xConnection::close0;
 
    private final InflightQueue inflights;
    private final BiConsumer<HttpConnection, Throwable> activationHandler;
@@ -361,6 +362,12 @@ class Http1xConnection extends ChannelDuplexHandler implements HttpConnection {
 
    @Override
    public void close() {
+      EventExecutor executor = this.executor;
+      assert executor != null;
+      EventLoops.run(executor, this, CLOSE_FN);
+   }
+
+   private void close0() {
       if (status == Status.OPEN) {
          status = Status.CLOSING;
          // We need to cancel requests manually before sending the FIN packet, otherwise the server
