@@ -6,7 +6,9 @@ should be one that a reviewer had to point out at least once.
 
 ## Skills
 
-Skills are at `.agents` folder.
+Skills are in `.agents/skills/`. If your tool does not list them, read the `SKILL.md` directly:
+
+- `new-working-tree`: create a git worktree with its own Maven local repository.
 
 ## Build
 
