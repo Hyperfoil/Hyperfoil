@@ -56,10 +56,12 @@ public final class EventLoops {
    }
 
    private static void rejected(EventExecutor executor, RejectedExecutionException e) {
-      if (!executor.isShuttingDown()) {
+      if (executor.isShuttingDown()) {
+         if (log.isTraceEnabled()) {
+            log.trace("Skipping task on the shutting down event loop {}", executor);
+         }
+      } else {
          log.warn("Failed to schedule task on event loop {}", executor, e);
-      } else if (log.isTraceEnabled()) {
-         log.trace("Skipping task on the shutting down event loop {}", executor);
       }
    }
 

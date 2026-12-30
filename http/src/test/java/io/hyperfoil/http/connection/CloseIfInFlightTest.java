@@ -4,6 +4,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
 import java.lang.reflect.Field;
 import java.util.concurrent.CountDownLatch;
@@ -26,6 +30,7 @@ import io.hyperfoil.core.impl.EventLoopFactory;
 import io.hyperfoil.core.session.SessionFactory;
 import io.hyperfoil.http.HttpRequestPool;
 import io.hyperfoil.http.HttpRunData;
+import io.hyperfoil.http.api.HttpConnectionPool;
 import io.hyperfoil.http.api.HttpMethod;
 import io.hyperfoil.http.api.HttpRequest;
 import io.hyperfoil.http.config.Http;
@@ -108,6 +113,60 @@ public class CloseIfInFlightTest {
       connection.closeIfInFlight(request);
       awaitDecisions();
       assertEquals(1, closes.get(), "Must not close when only a different request is in flight");
+   }
+
+   /**
+    * A close() called from another thread must run on the connection's event loop: the
+    * in-flight queue and the pool are confined to that loop. The request must be released
+    * there before the channel is closed.
+    */
+   @Test
+   public void testCloseFromOtherThreadRunsOnConnectionEventLoop() throws Exception {
+      Http1xConnection connection = newHttp1xConnection();
+      Session session = newSession();
+      HttpRequest request = HttpRequestPool.get(session).acquire();
+      runOnConnectionLoop(() -> connection.addInflight(request));
+
+      CountDownLatch released = new CountDownLatch(1);
+      CountDownLatch closed = new CountDownLatch(1);
+      AtomicReference<Thread> releaseThread = new AtomicReference<>();
+      AtomicReference<Boolean> becameAvailable = new AtomicReference<>();
+      AtomicReference<Boolean> afterRequest = new AtomicReference<>();
+      HttpConnectionPool pool = mock(HttpConnectionPool.class);
+      doAnswer(invocation -> {
+         releaseThread.set(Thread.currentThread());
+         becameAvailable.set(invocation.getArgument(1));
+         afterRequest.set(invocation.getArgument(2));
+         released.countDown();
+         return null;
+      }).when(pool).release(any(), anyBoolean(), anyBoolean());
+      connection.attach(pool);
+      connection.context().channel().closeFuture().addListener(future -> closed.countDown());
+
+      // The test thread is not the connection's event loop.
+      connection.close();
+
+      assertTrue(released.await(5, TimeUnit.SECONDS), "The close must release the in-flight request");
+      assertTrue(connectionLoop.inEventLoop(releaseThread.get()),
+            "The in-flight request must be released on the connection's event loop");
+      assertFalse(becameAvailable.get(), "A closing connection must not become available");
+      assertTrue(afterRequest.get(), "The release must be recorded as after the request");
+      assertTrue(closed.await(5, TimeUnit.SECONDS), "The channel must be closed");
+   }
+
+   /**
+    * When the connection's event loop is already terminated (benchmark teardown racing the
+    * close), the close must be dropped on that loop instead of letting the rejection escape.
+    */
+   @Test
+   public void testCloseFromOtherThreadAfterConnectionLoopShutdownIsDropped() throws Exception {
+      Http1xConnection connection = newHttp1xConnection();
+      group.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
+      assertTrue(group.isShutdown(), "The connection's event loop must be shut down");
+
+      connection.close();
+
+      assertTrue(connection.isOpen(), "The close must be dropped with its event loop");
    }
 
    /**
