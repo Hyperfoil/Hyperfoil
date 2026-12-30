@@ -44,6 +44,7 @@ public interface Properties {
    String CLUSTER_NAME = "io.hyperfoil.cluster.name";
    String CLUSTER_NODE_NAME = "io.hyperfoil.cluster.node_name";
    String REPORT_TEMPLATE = "io.hyperfoil.report.template";
+   String FILE_TRANSFER_CLIENT = "io.hyperfoil.file.transfer.client";
    String DISABLE_ENDPOINT_IDENTIFICATION = "io.hyperfoil.disable.endpoint.identification";
 
    static String get(String property, String def) {

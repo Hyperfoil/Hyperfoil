@@ -14,7 +14,7 @@ bin/controller.sh
 
 Any arguments passed to the scripts will be passed as-is to the `java` process.
 
-By default `io.hyperfoil.deployer` is set to `ssh` which means that the controller will deploy agents over SSH, based on the [agents configurion](/docs/user-guide/benchmark/agent/#ssh-deployer). This requires that the user account running the controller must have public-key SSH authorization set up using key `$HOME/.ssh/id_rsa`. The user also has to be able to copy files to the directory set in agent definition (by default `/tmp/hyperfoil`) using SCP - Hyperfoil automatically synchronizes library files in this folder with the currently running instance and then executes the agent.
+By default `io.hyperfoil.deployer` is set to `ssh` which means that the controller will deploy agents over SSH, based on the [agents configurion](/docs/user-guide/benchmark/agent/#ssh-deployer). This requires that the user account running the controller must have public-key SSH authorization set up using key `$HOME/.ssh/id_rsa`. The user also has to be able to copy files to the directory set in agent definition (by default `/tmp/hyperfoil`) using SCP or SFTP - Hyperfoil automatically synchronizes library files in this folder with the currently running instance and then executes the agent. The protocol is selected with `io.hyperfoil.file.transfer.client`, which defaults to `scp`.
 
 When you don't intend to run distributed benchmarks you can start the controller in _standalone_ mode:
 
@@ -35,6 +35,7 @@ Below is the comprehensive list of all the properties Hyperfoil recognizes. All 
 | io.hyperfoil.rundir                       | _root_/run         | Run result files (configs, stats...)                             |
 | io.hyperfoil.deployer                     | ssh                | Implementation for agents deployment                             |
 | io.hyperfoil.deployer.timeout             | 15000 ms           | Timeout for agents to start                                      |
+| io.hyperfoil.file.transfer.client         | scp                | Protocol used to copy agent files over SSH (`scp` or `sftp`)      |
 | io.hyperfoil.agent.init.timeout           | 120000 ms          | Timeout for each agent to initialize a benchmark, including session allocation and GC |
 | io.hyperfoil.agent.debug.port             |                    | If set, agent will be started with JVM debug port open           |
 | io.hyperfoil.agent.debug.suspend          | n                  | Suspend parameter for the debug port                             |
