@@ -10,6 +10,8 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 
 import org.junit.jupiter.api.Tag;
@@ -17,6 +19,7 @@ import org.junit.jupiter.api.Test;
 
 import io.hyperfoil.clustering.AgentInfo;
 import io.hyperfoil.controller.model.Run;
+import io.hyperfoil.deploy.ssh.SshDeployedAgent;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 
@@ -56,6 +59,26 @@ public class ClusteredContainerTest {
          assertEquals(AgentInfo.Status.STOPPED, agentStatus(run, "agent-a"));
          assertEquals(AgentInfo.Status.STOPPED, agentStatus(run, "agent-b"));
          assertNotEquals(agentAddress(run, "agent-a"), agentAddress(run, "agent-b"));
+      }
+   }
+
+   @Test
+   public void shouldDeployAgentsWithDifferentShells() throws Exception {
+      String clusterName = "e2e-" + UUID.randomUUID();
+      try (TestCluster cluster = TestCluster.start(clusterName, 60_000)) {
+         List<String> agents = new ArrayList<>();
+         for (SshDeployedAgent.Shell shell : SshDeployedAgent.Shell.values()) {
+            String name = "agent-" + shell.executable();
+            cluster.startAgent(name, shell);
+            agents.add(name);
+         }
+         String runId = cluster.startRun(benchmark(String.join(",", agents), 500, null));
+         Run run = cluster.awaitRun(runId);
+
+         assertCompletedWithoutErrors(run);
+         for (String agent : agents) {
+            assertEquals(AgentInfo.Status.STOPPED, agentStatus(run, agent));
+         }
       }
    }
 

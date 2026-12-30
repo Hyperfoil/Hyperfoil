@@ -33,6 +33,7 @@ import io.hyperfoil.controller.Client;
 import io.hyperfoil.controller.model.Agent;
 import io.hyperfoil.controller.model.Phase;
 import io.hyperfoil.controller.model.Run;
+import io.hyperfoil.deploy.ssh.SshDeployedAgent;
 import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonObject;
 
@@ -122,6 +123,10 @@ final class TestCluster implements AutoCloseable {
    }
 
    void startAgent(String name, String... additionalAliases) {
+      startAgent(name, SshDeployedAgent.Shell.BASH, additionalAliases);
+   }
+
+   void startAgent(String name, SshDeployedAgent.Shell shell, String... additionalAliases) {
       String[] aliases = new String[additionalAliases.length + 1];
       aliases[0] = name;
       System.arraycopy(additionalAliases, 0, aliases, 1, additionalAliases.length);
@@ -132,7 +137,7 @@ final class TestCluster implements AutoCloseable {
                cmd.withUser("root");
                cmd.withEntrypoint("sh");
             })
-            .withCommand("-c", "exec /usr/sbin/sshd -D -e")
+            .withCommand("-c", "/usr/sbin/usermod -s " + shell.path() + " root && exec /usr/sbin/sshd -D -e")
             // sshd logs this after it binds the port, so the agent is ready for the SSH deployer.
             .waitingFor(Wait.forLogMessage(".*Server listening on.*\\n", 1)
                   .withStartupTimeout(Duration.ofSeconds(60)))
