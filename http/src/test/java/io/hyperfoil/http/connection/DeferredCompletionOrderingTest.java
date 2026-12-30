@@ -1,5 +1,11 @@
 package io.hyperfoil.http.connection;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+
+import java.lang.reflect.Field;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -19,6 +25,8 @@ import io.hyperfoil.core.impl.EventLoopFactory;
 import io.hyperfoil.core.session.SessionFactory;
 import io.hyperfoil.http.HttpRequestPool;
 import io.hyperfoil.http.HttpRunData;
+import io.hyperfoil.http.api.HttpConnection;
+import io.hyperfoil.http.api.HttpConnectionPool;
 import io.hyperfoil.http.api.HttpMethod;
 import io.hyperfoil.http.api.HttpRequest;
 import io.hyperfoil.http.config.Http;
@@ -53,6 +61,35 @@ public class DeferredCompletionOrderingTest {
       if (connectionGroup != null) {
          connectionGroup.shutdownGracefully(0, 1, TimeUnit.SECONDS);
       }
+   }
+
+   @Test
+   public void testClosingConnectionIsNotReleasedAsAvailable() throws Exception {
+      // A completion handler can close the connection. The close future may complete later,
+      // so the connection is CLOSING (not CLOSED) when the completion callback returns it to
+      // the pool. It must not be reported as available while it is closing.
+      connectionGroup = EventLoopFactory.INSTANCE.create(1);
+      EventLoop connectionLoop = connectionGroup.next();
+      Http http = HttpBuilder.forTesting().protocol(Protocol.HTTP).host("localhost").port(0).build(true);
+      HttpClientPoolImpl clientPool = new HttpClientPoolImpl(http, new EventLoop[] { connectionLoop },
+            Benchmark.forTesting(), 0);
+      Http1xConnection connection = new Http1xConnection(clientPool, (c, t) -> {
+      });
+      AtomicBoolean becameAvailable = new AtomicBoolean();
+      HttpConnectionPool pool = mock(HttpConnectionPool.class);
+      doAnswer(invocation -> {
+         becameAvailable.set(invocation.getArgument(1));
+         return null;
+      }).when(pool).release(any(), anyBoolean(), anyBoolean());
+      connection.attach(pool);
+      Field status = Http1xConnection.class.getDeclaredField("status");
+      status.setAccessible(true);
+      status.set(connection, HttpConnection.Status.CLOSING);
+
+      connection.releasePoolAndPulse();
+
+      Assertions.assertFalse(becameAvailable.get(),
+            "A connection closed by a completion handler must not return to the available pool");
    }
 
    @Test
