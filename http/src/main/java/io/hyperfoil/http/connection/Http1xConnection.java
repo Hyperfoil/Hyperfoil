@@ -230,7 +230,7 @@ class Http1xConnection extends ChannelDuplexHandler implements HttpConnection {
          // (aboutToSend); such connection is currently checked out of the pool and the
          // pending send's afterRequestSent() will re-add it. Reporting it as became
          // available here as well would enqueue it in the pool twice.
-         boolean becameAvailable = aboutToSend == 0 && inFlight() == pipeliningLimit - 1 && !isClosed();
+         boolean becameAvailable = aboutToSend == 0 && inFlight() == pipeliningLimit - 1 && isOpen();
          if (log.isTraceEnabled()) {
             log.trace("releasePoolAndPulse: {} inFlight={}, aboutToSend={}, becameAvailable={}", this, inFlight(),
                   aboutToSend, becameAvailable);
