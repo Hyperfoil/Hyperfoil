@@ -34,9 +34,11 @@ public interface Messenger {
     * Sends a message without waiting for a reply.
     *
     * @param onFailure invoked when the message cannot be put on the wire, for example because
-    *        serialization fails. Runs synchronously on the calling thread when the failure happens
-    *        on the spot. The caller should abort the run so results are not missing data. Once the
-    *        message is on the wire there is no failure report: one-way delivery cannot fail later.
+    *        serialization fails or the transport cannot write it. Runs synchronously on the calling
+    *        thread when the failure happens on the spot; a failure the transport reports asynchronously
+    *        runs on the transport's context. The caller should abort the run so results are not missing
+    *        data. Once the message is on the wire there is no delivery report: one-way delivery cannot
+    *        confirm that a peer received it.
     * @throws NullPointerException if {@code address} or {@code onFailure} is null.
     */
    void send(String address, Object message, Consumer<Throwable> onFailure);
@@ -61,9 +63,10 @@ public interface Messenger {
     * Sends a message and waits for one reply using the transport's default timeout.
     *
     * @param onFailure same as {@link #send}: invoked only when the message cannot be put on the
-    *        wire (for example, serialization fails). It runs synchronously on the calling thread
-    *        when the failure happens on the spot, before the returned future reports the failure,
-    *        so a caller that must not lose data can tell a lost message from a failed exchange. It
+    *        wire (for example, serialization or a write failure). It runs synchronously on the calling
+    *        thread when the failure happens on the spot, before the returned future reports the
+    *        failure; a failure the transport reports asynchronously runs on the transport's context.
+    *        A caller that must not lose data can thus tell a lost message from a failed exchange. It
     *        is not invoked for reply failures - a reply timeout, no handler on the address, or the
     *        remote handler rejecting the message. A transmission failure fails the returned future
     *        as well.
@@ -166,6 +169,7 @@ public interface Messenger {
 
    /**
     * @return {@code true} if this transport can currently send messages to the node.
+    * @throws NullPointerException if {@code nodeId} is null.
     */
    boolean canReach(String nodeId);
 }
