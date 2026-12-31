@@ -19,9 +19,9 @@ import org.junit.jupiter.api.Test;
 import io.hyperfoil.api.session.SequenceInstance;
 import io.hyperfoil.api.session.Session;
 import io.hyperfoil.api.statistics.Statistics;
+import io.hyperfoil.http.TestHttpResponseHandlers;
 import io.hyperfoil.http.api.HttpConnection;
 import io.hyperfoil.http.api.HttpRequest;
-import io.hyperfoil.http.api.HttpResponseHandlers;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.util.concurrent.EventExecutor;
@@ -118,7 +118,7 @@ public class BaseResponseHandlerTest {
    }
 
    // Records what the guard dispatched; rawRequired drives requiresHandlingRawResponse.
-   private class RecordingHandlers implements HttpResponseHandlers {
+   private class RecordingHandlers extends TestHttpResponseHandlers {
       boolean rawRequired;
       int rawCount;
       int lastOffset;
@@ -138,34 +138,6 @@ public class BaseResponseHandlerTest {
          lastContent = data.getCharSequence(offset, length, StandardCharsets.UTF_8).toString();
       }
 
-      @Override
-      public void handleStatus(HttpRequest request, int status, String reason) {
-      }
-
-      @Override
-      public void handleThrowable(HttpRequest request, Throwable throwable) {
-      }
-
-      @Override
-      public void handleEnd(HttpRequest request, boolean executed, long responseTimestampNanos) {
-      }
-
-      @Override
-      public boolean requiresHandlingHeaders(HttpRequest request) {
-         return false;
-      }
-
-      @Override
-      public void handleHeader(HttpRequest request, CharSequence header, CharSequence value) {
-      }
-
-      @Override
-      public void handleBodyPart(HttpRequest request, ByteBuf data, int offset, int length, boolean isLastPart) {
-      }
-
-      @Override
-      public void handleRawRequest(HttpRequest request, ByteBuf data, int offset, int length) {
-      }
    }
 
    // release() counts instead of returning the request to a pool: the test owns the lifecycle.
