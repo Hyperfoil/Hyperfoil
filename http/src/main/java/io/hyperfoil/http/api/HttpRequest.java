@@ -49,6 +49,8 @@ public class HttpRequest extends Request {
    public static final Logger log = LogManager.getLogger(HttpRequest.class);
    // EventLoops.run passes the request at invocation time, so one constant serves all requests.
    private static final Consumer<HttpRequest> PROCEED_FN = HttpRequest::proceed0;
+   // Connections give non-negative ids, so this value never matches a completion event.
+   private static final long NOT_IN_FLIGHT = -1;
 
    public HttpResponseHandlers handlers;
    public HttpMethod method;
@@ -56,6 +58,10 @@ public class HttpRequest extends Request {
    public String path;
    public final CacheControl cacheControl;
    private HttpConnectionPool pool;
+   // Identifies this use of the pooled request on its connection. The connection sets it when
+   // it sends the request, and release() clears it on the session's executor. A completion event
+   // carries the id, so an event for an older use does not match.
+   private volatile long inflightId = NOT_IN_FLIGHT;
 
    public HttpRequest(Session session, boolean httpCacheEnabled) {
       super(session);
@@ -80,6 +86,17 @@ public class HttpRequest extends Request {
 
    public void start(HttpConnectionPool pool, HttpResponseHandlers handlers, SequenceInstance sequence, Statistics statistics) {
       start(pool, handlers, sequence, statistics, false);
+   }
+
+   /**
+    * Called by the connection on its event loop when it sends the request. The id must be
+    * non-negative and unique for this use of the request: no other connection and no later use
+    * on the same connection may give the same id. The connection passes the same id to
+    * {@link #onEnd}.
+    */
+   public void setInflightId(long inflightId) {
+      assert inflightId >= 0;
+      this.inflightId = inflightId;
    }
 
    public void send(HttpConnection connection,
@@ -133,6 +150,8 @@ public class HttpRequest extends Request {
       if (status() != Status.IDLE) {
          HttpRequestPool.get(session).release(this);
          setIdle();
+         // A completion event that is still queued for this use must not match the next use.
+         inflightId = NOT_IN_FLIGHT;
       }
    }
 
@@ -427,6 +446,69 @@ public class HttpRequest extends Request {
    }
 
    /**
+    * Completes the request: runs the completion handlers, releases the request and continues
+    * the session. This runs on the session's executor: inline when the caller is already on it,
+    * queued there otherwise.
+    * <p>
+    * Before the call, the connection must remove the request from its in-flight state.
+    * <p>
+    * The session may release the request and start it again before a queued event runs. So the
+    * event runs only if the request still has the given in-flight id; otherwise it is dropped.
+    *
+    * @param inflightId the id that the connection passed to {@link #setInflightId}.
+    * @param responseTimestampNanos when the connection finished parsing the response.
+    */
+   public void onEnd(long inflightId, long responseTimestampNanos) {
+      EventExecutor executor = session.executor();
+      if (executor.inEventLoop()) {
+         end0(inflightId, responseTimestampNanos);
+      } else {
+         EventLoops.runQueued(executor, new ResponseEvent(this).setEnd(inflightId, responseTimestampNanos));
+      }
+   }
+
+   private void end0(long inflightId, long responseTimestampNanos) {
+      assert session.executor().inEventLoop();
+      if (this.inflightId != inflightId) {
+         // The request was released after the response was parsed. It may already serve a new
+         // use, which this response must not touch.
+         return;
+      }
+      if (isCompleted()) {
+         // The request was completed after the response was parsed, e.g. it timed out.
+         release();
+         return;
+      }
+      // This method catches all handler failures. On the inline path a failure would reach the
+      // connection's pipeline, which closes the connection and cancels the other requests on it.
+      // The connection is not at fault: the response was parsed completely.
+      try {
+         enter();
+         try {
+            handlers.handleEnd(this, true, responseTimestampNanos);
+         } finally {
+            exit();
+         }
+      } catch (SessionStopException e) {
+         // If the handler called session.stop(), the session reset already released the request.
+         // A handler can also throw this exception without stopping the session. In both cases
+         // the session must not continue.
+         if (log.isDebugEnabled()) {
+            log.debug("#{} Session stopped while completing request", session.uniqueId());
+         }
+         completeAndRelease();
+         return;
+      } catch (Throwable t) {
+         log.error(new FormattedMessage("#{} Failed to complete request", session.uniqueId()), t);
+         if (isRunning()) {
+            cancel0(t);
+         }
+      }
+      completeAndRelease();
+      session.proceed();
+   }
+
+   /**
     * Cancels the request after a handler failed. When the handlers run inline, the failure
     * reaches the connection pipeline, and the pipeline closes the connection and cancels the
     * in-flight requests. When the event is queued, this method does the same work.
@@ -462,6 +544,7 @@ public class HttpRequest extends Request {
       private static final int HEADER = 1;
       private static final int BODY = 2;
       private static final int RAW = 3;
+      private static final int END = 4;
 
       final HttpRequest request;
       int type;
@@ -472,6 +555,8 @@ public class HttpRequest extends Request {
       ByteBuf data;
       int length;
       boolean isLastPart;
+      long inflightId;
+      long responseTimestampNanos;
 
       ResponseEvent(HttpRequest request) {
          this.request = request;
@@ -507,6 +592,13 @@ public class HttpRequest extends Request {
          return this;
       }
 
+      ResponseEvent setEnd(long inflightId, long responseTimestampNanos) {
+         this.type = END;
+         this.inflightId = inflightId;
+         this.responseTimestampNanos = responseTimestampNanos;
+         return this;
+      }
+
       @Override
       public void run() {
          try {
@@ -524,6 +616,9 @@ public class HttpRequest extends Request {
                case RAW:
                   // The copy owns the range and starts at 0.
                   request.rawData0(data, 0, length, isLastPart);
+                  break;
+               case END:
+                  request.end0(inflightId, responseTimestampNanos);
                   break;
                default:
                   throw new IllegalStateException("Unknown event type " + type);

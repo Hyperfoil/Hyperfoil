@@ -76,7 +76,9 @@ public class CompletionSiteTimestampTest {
             // no pool attached in this test
          }
       };
+      Http1xConnectionTestSupport.useInlineExecutor(connection);
       request.attach(connection);
+      connection.addInflight(request);
       Http1xResponseHandler handler = new Http1xResponseHandler(connection);
 
       long beforeCompletionNanos = System.nanoTime();
