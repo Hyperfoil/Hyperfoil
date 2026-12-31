@@ -10,10 +10,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import java.io.NotSerializableException;
@@ -23,6 +25,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
@@ -31,11 +34,16 @@ import org.mockito.ArgumentCaptor;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
+import io.vertx.core.VertxOptions;
 import io.vertx.core.eventbus.DeliveryOptions;
 import io.vertx.core.eventbus.EventBus;
 import io.vertx.core.eventbus.Message;
+import io.vertx.core.eventbus.MessageCodec;
+import io.vertx.core.eventbus.MessageProducer;
 import io.vertx.core.eventbus.ReplyException;
 import io.vertx.core.eventbus.ReplyFailure;
+import io.vertx.core.eventbus.impl.EventBusImpl;
+import io.vertx.core.eventbus.impl.MessageImpl;
 import io.vertx.core.internal.VertxInternal;
 import io.vertx.core.spi.cluster.ClusterManager;
 import io.vertx.core.spi.cluster.NodeListener;
@@ -249,6 +257,37 @@ public class EventBusMessengerTest {
    }
 
    @Test
+   public void requestShouldReportAnAsynchronousLocalFailureToTheHandler() {
+      EventBus eb = mock(EventBus.class);
+      UncheckedIOException failure = encodeFailure();
+      doReturn(Future.failedFuture(failure)).when(eb).request(ADDRESS, BODY);
+      AtomicReference<Throwable> reported = new AtomicReference<>();
+
+      Future<Object> result = messenger(eb).request(ADDRESS, BODY, reported::set);
+
+      assertTrue(result.failed());
+      assertSame(failure, result.cause());
+      assertSame(failure, reported.get(), "a local failure that is not a reply failure means the message was lost");
+   }
+
+   @Test
+   public void requestShouldNotInvokeOnFailureTwiceWhenItThrows() {
+      EventBus eb = mock(EventBus.class);
+      UncheckedIOException failure = encodeFailure();
+      doReturn(Future.failedFuture(failure)).when(eb).request(ADDRESS, BODY);
+      AtomicInteger calls = new AtomicInteger();
+      RuntimeException abort = new RuntimeException("abort");
+
+      Future<Object> result = messenger(eb).request(ADDRESS, BODY, cause -> {
+         calls.incrementAndGet();
+         throw abort;
+      });
+
+      assertEquals(1, calls.get(), "the callback must not be invoked again by the request catch block");
+      assertSame(failure, result.cause(), "the callback's exception must not replace the send failure");
+   }
+
+   @Test
    public void remoteFailureShouldNotCarryALocalStackTrace() {
       // The exception is synthesized on this node from the remote rejection reason, so a local stack trace
       // would point at transport plumbing, not at the remote error. Logged under an "agent node" heading it
@@ -259,9 +298,11 @@ public class EventBusMessengerTest {
    @Test
    public void sendShouldReportAnEncodingFailureToTheHandler() {
       EventBus eb = mock(EventBus.class);
+      MessageProducer<Object> producer = mock(MessageProducer.class);
+      doReturn(producer).when(eb).sender(ADDRESS);
       UncheckedIOException failure = encodeFailure();
       AtomicReference<Throwable> reported = new AtomicReference<>();
-      doThrow(failure).when(eb).send(ADDRESS, BODY);
+      doThrow(failure).when(producer).write(BODY);
 
       messenger(eb).send(ADDRESS, BODY, reported::set);
 
@@ -269,22 +310,107 @@ public class EventBusMessengerTest {
    }
 
    @Test
-   public void sendShouldReachTheBusAndLeaveTheHandlerAloneWhenEncodingSucceeds() {
+   public void sendShouldReportAnAsynchronousWriteFailureToTheHandler() {
       EventBus eb = mock(EventBus.class);
+      MessageProducer<Object> producer = mock(MessageProducer.class);
+      doReturn(producer).when(eb).sender(ADDRESS);
+      UncheckedIOException failure = encodeFailure();
+      doReturn(Future.failedFuture(failure)).when(producer).write(BODY);
       AtomicReference<Throwable> reported = new AtomicReference<>();
 
       messenger(eb).send(ADDRESS, BODY, reported::set);
 
-      verify(eb).send(ADDRESS, BODY);
+      assertSame(failure, reported.get(), "clustered encoding can fail after the send call returns");
+   }
+
+   @Test
+   public void sendShouldNotCatchExceptionsFromOnFailure() {
+      EventBus eb = mock(EventBus.class);
+      MessageProducer<Object> producer = mock(MessageProducer.class);
+      doReturn(producer).when(eb).sender(ADDRESS);
+      doReturn(Future.failedFuture(encodeFailure())).when(producer).write(BODY);
+      AtomicInteger calls = new AtomicInteger();
+      RuntimeException abort = new RuntimeException("abort");
+
+      RuntimeException thrown = assertThrows(RuntimeException.class,
+            () -> messenger(eb).send(ADDRESS, BODY, failure -> {
+               calls.incrementAndGet();
+               throw abort;
+            }));
+
+      assertSame(abort, thrown);
+      assertEquals(1, calls.get(), "the callback must not be invoked again by the send catch block");
+   }
+
+   @Test
+   public void sendShouldNotReportNoHandlersAsAWriteFailure() {
+      EventBus eb = mock(EventBus.class);
+      MessageProducer<Object> producer = mock(MessageProducer.class);
+      doReturn(producer).when(eb).sender(ADDRESS);
+      doReturn(Future.failedFuture(new ReplyException(ReplyFailure.NO_HANDLERS, "no listener")))
+            .when(producer).write(BODY);
+      AtomicReference<Throwable> reported = new AtomicReference<>();
+
+      messenger(eb).send(ADDRESS, BODY, reported::set);
+
+      assertNull(reported.get(), "a one-way send without a listener keeps its fire-and-forget semantics");
+   }
+
+   @Test
+   public void publishShouldNotReportNoHandlersAsAWriteFailure() {
+      EventBus eb = mock(EventBus.class);
+      MessageProducer<Object> producer = mock(MessageProducer.class);
+      doReturn(producer).when(eb).publisher(ADDRESS);
+      doReturn(Future.failedFuture(new ReplyException(ReplyFailure.NO_HANDLERS, "no listener")))
+            .when(producer).write(BODY);
+      AtomicReference<Throwable> reported = new AtomicReference<>();
+
+      messenger(eb).publish(ADDRESS, BODY, reported::set);
+
+      assertNull(reported.get(), "a publish without listeners is not a lost message");
+   }
+
+   @Test
+   public void sendShouldRunTheClusteredCodecOnTheCallerStack() {
+      VertxInternal vertx = mock(VertxInternal.class);
+      EventBusImpl eb = mock(EventBusImpl.class);
+      doReturn(true).when(vertx).isClustered();
+      doReturn(eb).when(vertx).eventBus();
+      MessageCodec<Object, Object> codec = mock(MessageCodec.class);
+      UncheckedIOException failure = encodeFailure();
+      doThrow(failure).when(codec).encodeToWire(any(), eq(BODY));
+      MessageImpl<Object, Object> message = new MessageImpl<>(ADDRESS, null, BODY, codec, true, eb);
+      doReturn(message).when(eb).createMessage(eq(true), eq(false), eq(ADDRESS), any(), eq(BODY), any());
+      AtomicReference<Throwable> reported = new AtomicReference<>();
+
+      new EventBusMessenger(vertx).send(ADDRESS, BODY, reported::set);
+
+      assertSame(failure, reported.get(), "clustered encoding must be attempted before the send call returns");
+      verify(codec).encodeToWire(any(), eq(BODY));
+   }
+
+   @Test
+   public void sendShouldReachTheBusAndLeaveTheHandlerAloneWhenEncodingSucceeds() {
+      EventBus eb = mock(EventBus.class);
+      MessageProducer<Object> producer = mock(MessageProducer.class);
+      doReturn(producer).when(eb).sender(ADDRESS);
+      doReturn(Future.succeededFuture()).when(producer).write(BODY);
+      AtomicReference<Throwable> reported = new AtomicReference<>();
+
+      messenger(eb).send(ADDRESS, BODY, reported::set);
+
+      verify(producer).write(BODY);
       assertNull(reported.get(), "a healthy send must not look like a lost message");
    }
 
    @Test
    public void publishShouldReportAnEncodingFailureToTheHandler() {
       EventBus eb = mock(EventBus.class);
+      MessageProducer<Object> producer = mock(MessageProducer.class);
+      doReturn(producer).when(eb).publisher(ADDRESS);
       UncheckedIOException failure = encodeFailure();
       AtomicReference<Throwable> reported = new AtomicReference<>();
-      doThrow(failure).when(eb).publish(ADDRESS, BODY);
+      doThrow(failure).when(producer).write(BODY);
 
       messenger(eb).publish(ADDRESS, BODY, reported::set);
 
@@ -292,13 +418,30 @@ public class EventBusMessengerTest {
    }
 
    @Test
-   public void publishShouldReachTheBusAndLeaveTheHandlerAloneWhenEncodingSucceeds() {
+   public void publishShouldReportAnAsynchronousWriteFailureToTheHandler() {
       EventBus eb = mock(EventBus.class);
+      MessageProducer<Object> producer = mock(MessageProducer.class);
+      doReturn(producer).when(eb).publisher(ADDRESS);
+      UncheckedIOException failure = encodeFailure();
+      doReturn(Future.failedFuture(failure)).when(producer).write(BODY);
       AtomicReference<Throwable> reported = new AtomicReference<>();
 
       messenger(eb).publish(ADDRESS, BODY, reported::set);
 
-      verify(eb).publish(ADDRESS, BODY);
+      assertSame(failure, reported.get(), "clustered encoding can fail after the publish call returns");
+   }
+
+   @Test
+   public void publishShouldReachTheBusAndLeaveTheHandlerAloneWhenEncodingSucceeds() {
+      EventBus eb = mock(EventBus.class);
+      MessageProducer<Object> producer = mock(MessageProducer.class);
+      doReturn(producer).when(eb).publisher(ADDRESS);
+      doReturn(Future.succeededFuture()).when(producer).write(BODY);
+      AtomicReference<Throwable> reported = new AtomicReference<>();
+
+      messenger(eb).publish(ADDRESS, BODY, reported::set);
+
+      verify(producer).write(BODY);
       assertNull(reported.get(), "a healthy publish must not look like a lost message");
    }
 
@@ -314,11 +457,34 @@ public class EventBusMessengerTest {
    @Test
    public void sendShouldLetAnErrorEscapeRatherThanCallTheHandler() {
       EventBus eb = mock(EventBus.class);
+      MessageProducer<Object> producer = mock(MessageProducer.class);
+      doReturn(producer).when(eb).sender(ADDRESS);
       AtomicReference<Throwable> reported = new AtomicReference<>();
-      doThrow(new StackOverflowError()).when(eb).send(ADDRESS, BODY);
+      doThrow(new StackOverflowError()).when(producer).write(BODY);
 
       assertThrows(StackOverflowError.class, () -> messenger(eb).send(ADDRESS, BODY, reported::set));
       assertNull(reported.get(), "an Error is not a lost message");
+   }
+
+   @Test
+   public void oneWayMessagesWithoutListenersMustNotReportFailuresOnARealEventBus() throws Exception {
+      Vertx vertx = Vertx.vertx();
+      try {
+         EventBusMessenger messenger = new EventBusMessenger(vertx);
+         AtomicReference<Throwable> reported = new AtomicReference<>();
+         CountDownLatch checked = new CountDownLatch(1);
+         vertx.runOnContext(ignored -> {
+            messenger.send(ADDRESS, BODY, reported::set);
+            messenger.publish(ADDRESS + ".publish", BODY, reported::set);
+            // The local event bus completes both write futures on this context.
+            vertx.runOnContext(ignored2 -> checked.countDown());
+         });
+
+         assertTrue(checked.await(5, TimeUnit.SECONDS), "the event loop did not run the check");
+         assertNull(reported.get(), "no listener is a delivery outcome, not a write failure");
+      } finally {
+         vertx.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+      }
    }
 
    @Test
@@ -349,6 +515,47 @@ public class EventBusMessengerTest {
 
          assertInstanceOf(RemoteFailureException.class, failure.getCause());
          assertEquals("not like this", failure.getCause().getMessage());
+      } finally {
+         vertx.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+      }
+   }
+
+   @Test
+   public void shouldFailWithARemoteFailureWhenTheHandlerThrows() throws Exception {
+      Vertx vertx = Vertx.vertx();
+      try {
+         EventBusMessenger messenger = new EventBusMessenger(vertx);
+         messenger.onMessage(ADDRESS, message -> {
+            throw new IllegalStateException("handler exploded");
+         });
+
+         ExecutionException failure = assertThrows(ExecutionException.class, () -> messenger.request(ADDRESS, BODY)
+               .toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS));
+
+         assertInstanceOf(RemoteFailureException.class, failure.getCause(),
+               "an exception in the handler must fail the request instead of leaving it to time out");
+         assertTrue(failure.getCause().getMessage().contains("handler exploded"));
+      } finally {
+         vertx.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+      }
+   }
+
+   @Test
+   public void shouldFailTheRequestWhenAnAsyncReplyCannotBeEncoded() throws Exception {
+      Vertx vertx = Vertx.vertx();
+      try {
+         EventBusMessenger messenger = new EventBusMessenger(vertx);
+         messenger.onMessage(ADDRESS, message -> vertx.runOnContext(ignored -> {
+            // java.lang.Object has no codec, so preflight fails after the handler has returned.
+            message.reply(new Object());
+         }));
+
+         ExecutionException failure = assertThrows(ExecutionException.class,
+               () -> messenger.request(ADDRESS, BODY, 1000).toCompletionStage().toCompletableFuture()
+                     .get(5, TimeUnit.SECONDS));
+
+         assertInstanceOf(RemoteFailureException.class, failure.getCause(),
+               "the async reply failure must reach the caller instead of waiting for the timeout");
       } finally {
          vertx.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
       }
@@ -451,6 +658,7 @@ public class EventBusMessengerTest {
       assertThrows(NullPointerException.class, () -> messenger.onMessage(null, message -> {
       }));
       assertThrows(NullPointerException.class, () -> messenger.onNodeLeft(null));
+      assertThrows(NullPointerException.class, () -> messenger.canReach(null));
    }
 
    @Test
@@ -487,6 +695,97 @@ public class EventBusMessengerTest {
          assertTrue(onEventLoop.get(), "the callback must run on the registering context, not the notifier thread");
       } finally {
          vertx.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+      }
+   }
+
+   @Test
+   public void registrationsFromAPlainThreadMustShareOneContext() throws Exception {
+      Vertx vertx = Vertx.vertx();
+      try {
+         // A plain thread has no current context, and every Vertx.getOrCreateContext() call creates a new
+         // event-loop context. The messenger must cache one fallback for both registration methods.
+         VertxInternal clustered = mock(VertxInternal.class);
+         doReturn(true).when(clustered).isClustered();
+         doReturn(vertx.eventBus()).when(clustered).eventBus();
+         doAnswer(invocation -> vertx.getOrCreateContext()).when(clustered).getOrCreateContext();
+         ClusterManager clusterManager = mock(ClusterManager.class);
+         doReturn(clusterManager).when(clustered).clusterManager();
+
+         EventBusMessenger messenger = new EventBusMessenger(clustered);
+         CountDownLatch messageDelivered = new CountDownLatch(1);
+         CountDownLatch nodeLeftDelivered = new CountDownLatch(1);
+         AtomicReference<Thread> messageThread = new AtomicReference<>();
+         AtomicReference<Thread> nodeLeftThread = new AtomicReference<>();
+         messenger.onMessage(ADDRESS, message -> {
+            messageThread.set(Thread.currentThread());
+            messageDelivered.countDown();
+         });
+         messenger.onNodeLeft(nodeId -> {
+            nodeLeftThread.set(Thread.currentThread());
+            nodeLeftDelivered.countDown();
+         });
+         verify(clustered, times(1)).getOrCreateContext();
+
+         vertx.eventBus().send(ADDRESS, BODY);
+         ArgumentCaptor<NodeListener> listener = ArgumentCaptor.forClass(NodeListener.class);
+         verify(clusterManager).nodeListener(listener.capture());
+         listener.getValue().nodeLeft("gone-node");
+
+         assertTrue(messageDelivered.await(5, TimeUnit.SECONDS), "the message was never delivered");
+         assertTrue(nodeLeftDelivered.await(5, TimeUnit.SECONDS), "the node-left callback was never invoked");
+         assertSame(messageThread.get(), nodeLeftThread.get(),
+               "callbacks registered from a plain thread must not run on different event loops");
+      } finally {
+         vertx.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+      }
+   }
+
+   @Test
+   public void registrationsFromAnotherVertxThreadMustShareOneContext() throws Exception {
+      Vertx vertxA = Vertx.vertx();
+      Vertx vertxB = Vertx.builder().with(new VertxOptions().setEventLoopPoolSize(2)).build();
+      try {
+         // B sees A's context as current. It must not use that context nor create a fresh B context for
+         // each registration call.
+         VertxInternal clusteredB = mock(VertxInternal.class);
+         doReturn(true).when(clusteredB).isClustered();
+         doReturn(vertxB.eventBus()).when(clusteredB).eventBus();
+         doAnswer(invocation -> vertxB.getOrCreateContext()).when(clusteredB).getOrCreateContext();
+         ClusterManager clusterManager = mock(ClusterManager.class);
+         doReturn(clusterManager).when(clusteredB).clusterManager();
+
+         EventBusMessenger messenger = new EventBusMessenger(clusteredB);
+         CountDownLatch registered = new CountDownLatch(1);
+         CountDownLatch messageDelivered = new CountDownLatch(1);
+         CountDownLatch nodeLeftDelivered = new CountDownLatch(1);
+         AtomicReference<Thread> messageThread = new AtomicReference<>();
+         AtomicReference<Thread> nodeLeftThread = new AtomicReference<>();
+         vertxA.runOnContext(ignored -> {
+            messenger.onMessage(ADDRESS, message -> {
+               messageThread.set(Thread.currentThread());
+               messageDelivered.countDown();
+            });
+            messenger.onNodeLeft(nodeId -> {
+               nodeLeftThread.set(Thread.currentThread());
+               nodeLeftDelivered.countDown();
+            });
+            registered.countDown();
+         });
+         assertTrue(registered.await(5, TimeUnit.SECONDS), "registrations did not run");
+         verify(clusteredB, times(1)).getOrCreateContext();
+
+         vertxB.eventBus().send(ADDRESS, BODY);
+         ArgumentCaptor<NodeListener> listener = ArgumentCaptor.forClass(NodeListener.class);
+         verify(clusterManager).nodeListener(listener.capture());
+         listener.getValue().nodeLeft("gone-node");
+
+         assertTrue(messageDelivered.await(5, TimeUnit.SECONDS), "the message was never delivered");
+         assertTrue(nodeLeftDelivered.await(5, TimeUnit.SECONDS), "the node-left callback was never invoked");
+         assertSame(messageThread.get(), nodeLeftThread.get(),
+               "registrations made from another Vert.x instance's thread must share one fallback context");
+      } finally {
+         vertxB.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+         vertxA.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
       }
    }
 }
