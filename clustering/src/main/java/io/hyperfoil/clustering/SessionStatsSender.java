@@ -25,8 +25,10 @@ public class SessionStatsSender implements SessionStatsConsumer {
 
    public void send() {
       if (sessionStats != null) {
-         messenger.send(Feeds.STATS, new SessionStatsMessage(address, runId, System.currentTimeMillis(), sessionStats),
-               e -> abort.accept("session statistics", e));
+         // A one-way send does not confirm that the controller recorded the statistics. The controller
+         // replies to every stats message, so use a confirmed exchange and abort when it fails.
+         messenger.request(Feeds.STATS, new SessionStatsMessage(address, runId, System.currentTimeMillis(), sessionStats),
+               "session statistics", abort);
          sessionStats = null;
       }
    }

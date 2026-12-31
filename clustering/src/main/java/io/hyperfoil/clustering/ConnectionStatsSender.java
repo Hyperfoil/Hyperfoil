@@ -24,8 +24,10 @@ public class ConnectionStatsSender implements ConnectionStatsConsumer {
    }
 
    public void send() {
-      messenger.send(Feeds.STATS, new ConnectionStatsMessage(address, runId, System.currentTimeMillis(), stats),
-            e -> abort.accept("connection statistics", e));
+      // A one-way send does not confirm that the controller recorded the statistics. The controller
+      // replies to every stats message, so use a confirmed exchange and abort when it fails.
+      messenger.request(Feeds.STATS, new ConnectionStatsMessage(address, runId, System.currentTimeMillis(), stats),
+            "connection statistics", abort);
       // the eventBus may process this asynchronously so we can't reuse the map
       stats = new HashMap<>();
    }
