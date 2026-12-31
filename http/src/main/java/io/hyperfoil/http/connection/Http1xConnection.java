@@ -210,10 +210,18 @@ class Http1xConnection extends ChannelDuplexHandler implements HttpConnection {
    }
 
    /**
-    * Adds the request to the in-flight queue.
+    * Adds the request to the in-flight queue and gives it its in-flight id.
     */
    void addInflight(HttpRequest request) {
       inflights.add(request);
+   }
+
+   /**
+    * Returns the in-flight id of the request at the head of the queue. Call it before the
+    * request is removed. The result has no meaning when the queue is empty.
+    */
+   long headInflightId() {
+      return inflights.headId();
    }
 
    private void writeHeader(ByteBuf buf, byte[] name, byte[] value) {

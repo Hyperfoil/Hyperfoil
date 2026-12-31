@@ -60,7 +60,7 @@ public class HttpRequestPool extends LimitedPoolResource<HttpRequest> {
             // Close the connection only if this request is still in flight on it. Once the connection's
             // event loop finishes the request and returns the connection to the pool, another session
             // may reuse it. Let the connection decide on its own event loop so the check and close are
-            // serialized with completion cleanup.
+            // serialized with completion cleanup. See HttpRequest#onEnd.
             // Read the field once so the null check and method call use the same reference.
             HttpConnection connection = request.connection();
             if (connection != null) {

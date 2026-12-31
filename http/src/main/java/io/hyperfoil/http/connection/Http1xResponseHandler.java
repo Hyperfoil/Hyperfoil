@@ -3,7 +3,6 @@ package io.hyperfoil.http.connection;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import io.hyperfoil.api.session.SessionStopException;
 import io.hyperfoil.http.api.HttpConnection;
 import io.hyperfoil.http.api.HttpRequest;
 import io.hyperfoil.http.api.HttpResponseHandlers;
@@ -499,42 +498,28 @@ public class Http1xResponseHandler extends BaseResponseHandler {
 
    @Override
    protected void onCompletion(HttpRequest request) {
-      boolean removed = false;
-      // When previous handlers throw an error the request is already completed
-      if (!request.isCompleted()) {
-         // Capture the timestamp when the response is fully parsed, before the completion handlers
-         // and connection bookkeeping below. The status, header and body handlers have already run.
-         long responseTimestampNanos = System.nanoTime();
-         request.enter();
-         try {
-            request.handlers().handleEnd(request, true, responseTimestampNanos);
-            if (trace) {
-               log.trace("Completed response on {}", this);
-            }
-         } catch (SessionStopException e) {
-            // handleEnd marks the request as completed in its finally block, but does not return
-            // it to the pool. Rethrowing SessionStopException skips the normal release at the end
-            // of onCompletion, so we must release it here:
-            // - if session.stop() was called, the session reset already released it (no-op here);
-            // - if SessionStopException was thrown directly, this returns the request to the pool.
-            request.release();
-            if (connection.removeRequest(0, request)) {
-               ((Http1xConnection) connection).releasePoolAndPulse();
-            }
-            throw e;
-         } finally {
-            request.exit();
-         }
-         removed = connection.removeRequest(0, request);
-         request.session.proceed();
+      // Captured when the response is fully parsed, before the bookkeeping and the dispatch
+      // below; the dispatch and the completion handlers must not add to the measured response
+      // time. The status, header and body handlers have already run.
+      long responseTimestampNanos = System.nanoTime();
+      Http1xConnection http1xConnection = (Http1xConnection) connection;
+
+      // The response completes the request at the head. Capture its id before removing it.
+      long inflightId = http1xConnection.headInflightId();
+
+      // A close may have cancelled the request while the response was parsed.
+      if (!connection.removeRequest(0, request)) {
+         return;
       }
-      assert request.isCompleted();
-      request.release();
+
+      // The request is out of the connection's in-flight state, so the completion task can
+      // release it.
+      request.onEnd(inflightId, responseTimestampNanos);
       if (trace) {
-         log.trace("Releasing request");
+         log.trace("Completed response on {}", this);
       }
-      if (removed) {
-         ((Http1xConnection) connection).releasePoolAndPulse();
-      }
+      // The completion may run later on the session's executor. Return the connection to the
+      // pool now; the completion task releases the request.
+      http1xConnection.releasePoolAndPulse();
    }
 }
