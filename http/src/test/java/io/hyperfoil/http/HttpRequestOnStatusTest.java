@@ -24,8 +24,6 @@ import io.hyperfoil.api.session.SessionStopException;
 import io.hyperfoil.api.statistics.Statistics;
 import io.hyperfoil.http.api.HttpConnection;
 import io.hyperfoil.http.api.HttpRequest;
-import io.hyperfoil.http.api.HttpResponseHandlers;
-import io.netty.buffer.ByteBuf;
 import io.netty.util.concurrent.EventExecutor;
 
 /**
@@ -174,7 +172,7 @@ public class HttpRequestOnStatusTest {
    }
 
    // Records what the dispatch delivered; can fail or stop the session the way a handler would.
-   private class RecordingHandlers implements HttpResponseHandlers {
+   private class RecordingHandlers extends TestHttpResponseHandlers {
       int statusCount;
       int lastStatus;
       String lastReason;
@@ -205,30 +203,6 @@ public class HttpRequestOnStatusTest {
          }
       }
 
-      @Override
-      public void handleEnd(HttpRequest request, boolean executed, long responseTimestampNanos) {
-      }
-
-      @Override
-      public boolean requiresHandlingHeaders(HttpRequest request) {
-         return false;
-      }
-
-      @Override
-      public void handleHeader(HttpRequest request, CharSequence header, CharSequence value) {
-      }
-
-      @Override
-      public void handleBodyPart(HttpRequest request, ByteBuf data, int offset, int length, boolean isLastPart) {
-      }
-
-      @Override
-      public void handleRawRequest(HttpRequest request, ByteBuf data, int offset, int length) {
-      }
-
-      @Override
-      public void handleRawResponse(HttpRequest request, ByteBuf data, int offset, int length, boolean isLastPart) {
-      }
    }
 
    // release() counts instead of returning the request to a pool: the test owns the lifecycle.
