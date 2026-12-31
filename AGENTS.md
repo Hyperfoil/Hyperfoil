@@ -100,8 +100,9 @@ handlers, parsers, `Statistics`, connections, request timeouts.
 
 ## Code style
 
-- With a pattern match, put the expected case first: `if (body instanceof Foo foo) { ... } else { ... }`.
-  Do not write the negated form `if (!(body instanceof Foo foo)) { ...; return; }`.
+- Put the expected case first in an `if`, including pattern matches:
+  `if (executor.inEventLoop()) { ... } else { ... }`, not `if (!executor.inEventLoop()) { ...; return; }`;
+  `if (body instanceof Foo foo) { ... } else { ... }`, not `if (!(body instanceof Foo foo)) { ...; return; }`.
 
 ## Writing and comments
 
