@@ -104,7 +104,7 @@
         <version.metainf-services>1.11</version.metainf-services>
         <version.slf4j>2.0.20</version.slf4j>
         <version.snakeyaml>2.7</version.snakeyaml>
-        <version.snakeyaml-engine>3.1.1</version.snakeyaml-engine>
+        <version.snakeyaml-engine>3.2</version.snakeyaml-engine>
         <version.apache.sshd>2.20.1</version.apache.sshd>
         <version.jboss-logging>3.6.3.Final</version.jboss-logging>
         <version.jctools>4.0.7</version.jctools>
